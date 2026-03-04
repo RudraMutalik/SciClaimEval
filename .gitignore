@@ -1,0 +1,31 @@
+# API keys in config
+config.yaml
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+*.env
+
+# Results
+results/
+
+# Data
+sciclaimeval-data/
+sciclaimeval-test-data/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# logs
+*.log
+*.out
+*.err
+results*

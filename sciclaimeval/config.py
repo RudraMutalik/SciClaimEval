@@ -1,0 +1,131 @@
+"""Configuration loading and validation."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+
+class DataConfig(BaseModel):
+    dataset_id: str = "alabnii/sciclaimeval-shared-task"
+    data_dir: str = "./data"
+    split: Literal["dev", "test"] = "dev"
+    limit: int | None = None  # Limit to N claims/samples per task (test run)
+
+
+class TaskConfig(BaseModel):
+    subtasks: list[int] = [1, 2]
+
+
+class APIKeysConfig(BaseModel):
+    openai: str = ""
+    anthropic: str = ""
+    google: str = ""
+    openrouter: str = ""
+
+    @model_validator(mode="after")
+    def _fill_from_env(self) -> "APIKeysConfig":
+        env_map = {
+            "openai": "SCICLAIMEVAL_OPENAI_API_KEY",
+            "anthropic": "SCICLAIMEVAL_ANTHROPIC_API_KEY",
+            "google": "SCICLAIMEVAL_GOOGLE_API_KEY",
+            "openrouter": "SCICLAIMEVAL_OPENROUTER_API_KEY",
+        }
+        for field_name, env_var in env_map.items():
+            if not getattr(self, field_name):
+                val = os.environ.get(env_var, "") or os.environ.get(
+                    f"{field_name.upper()}_API_KEY", ""
+                )
+                if val:
+                    object.__setattr__(self, field_name, val)
+        return self
+
+
+class LocalModelConfig(BaseModel):
+    tensor_parallel_size: int = 2
+    gpu_memory_utilization: float = 0.90
+    max_model_len: int = 16384
+    port: int = 8100
+
+
+class ModelConfig(BaseModel):
+    model_config = {"protected_namespaces": ()}
+
+    name: str
+    provider: Literal["openai", "anthropic", "google", "openrouter", "local"]
+    model_id: str
+    enabled: bool = True
+    local: LocalModelConfig | None = None
+
+
+class InferenceConfig(BaseModel):
+    num_samples: int = 10
+    temperature: float = 0.7
+    max_tokens: int = 2048
+    max_concurrency: int = 16
+    max_retries: int = 5
+    retry_base_delay: float = 1.0
+
+
+class EvidenceConfig(BaseModel):
+    prefer_structured_tables: bool = True
+    compute_figure_diffs: bool = True
+    diff_ssim_threshold: float = 0.98
+
+
+class PromptingConfig(BaseModel):
+    strategy: Literal["joint_pair", "independent", "decomposition"] = "joint_pair"
+    chain_of_thought: bool = True
+    few_shot_k: int = 3
+
+
+class EnsembleConfig(BaseModel):
+    method: Literal["majority_vote", "weighted_vote", "confidence_weighted"] = (
+        "weighted_vote"
+    )
+    pair_consistency: bool = True
+
+
+class OutputConfig(BaseModel):
+    dir: str = "./results"
+    include_scores: bool = True
+
+
+class Config(BaseModel):
+    data: DataConfig = Field(default_factory=DataConfig)
+    task: TaskConfig = Field(default_factory=TaskConfig)
+    api_keys: APIKeysConfig = Field(default_factory=APIKeysConfig)
+    models: list[ModelConfig] = Field(default_factory=list)
+    inference: InferenceConfig = Field(default_factory=InferenceConfig)
+    evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
+    prompting: PromptingConfig = Field(default_factory=PromptingConfig)
+    ensemble: EnsembleConfig = Field(default_factory=EnsembleConfig)
+    output: OutputConfig = Field(default_factory=OutputConfig)
+
+    @property
+    def enabled_models(self) -> list[ModelConfig]:
+        return [m for m in self.models if m.enabled]
+
+    @property
+    def data_root(self) -> Path:
+        return Path(self.data.data_dir)
+
+    @property
+    def output_dir(self) -> Path:
+        p = Path(self.output.dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+
+def load_config(path: str | Path) -> Config:
+    """Load and validate configuration from a YAML file."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        raw: dict[str, Any] = yaml.safe_load(f) or {}
+    return Config(**raw)

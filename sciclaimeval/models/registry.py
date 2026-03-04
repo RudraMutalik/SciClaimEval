@@ -1,0 +1,71 @@
+"""Model backend factory / registry.
+
+Backends are imported lazily so the module can be loaded even when
+specific API client libraries (openai, anthropic, google-genai) are
+not installed.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+from ..config import ModelConfig
+from .base import VLMBackend
+
+# Maps provider name → (module path relative to this package, class name)
+_PROVIDER_MAP: dict[str, tuple[str, str]] = {
+    "openai": (".openai_vlm", "OpenAIBackend"),
+    "anthropic": (".anthropic_vlm", "AnthropicBackend"),
+    "google": (".google_vlm", "GoogleBackend"),
+    "openrouter": (".openai_vlm", "OpenAIBackend"),  # OpenAI-compatible API
+    "local": (".local_vlm", "LocalVLMBackend"),
+}
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+
+def _import_backend(provider: str) -> type[VLMBackend]:
+    """Lazily import and return the backend class for *provider*."""
+    entry = _PROVIDER_MAP.get(provider)
+    if entry is None:
+        raise ValueError(
+            f"Unknown provider '{provider}'. "
+            f"Available: {list(_PROVIDER_MAP)}"
+        )
+    module_path, class_name = entry
+    module = importlib.import_module(module_path, package=__package__)
+    return getattr(module, class_name)
+
+
+def get_backend(
+    model_cfg: ModelConfig,
+    api_key: str = "",
+    *,
+    max_retries: int = 5,
+    retry_base_delay: float = 1.0,
+    rate_limiter: Any = None,
+) -> VLMBackend:
+    """Instantiate the appropriate backend for a model config entry."""
+    cls = _import_backend(model_cfg.provider)
+
+    kwargs: dict[str, Any] = {
+        "model_name": model_cfg.name,
+        "model_id": model_cfg.model_id,
+        "max_retries": max_retries,
+        "retry_base_delay": retry_base_delay,
+    }
+
+    if model_cfg.provider == "local":
+        if model_cfg.local:
+            kwargs["port"] = model_cfg.local.port
+    else:
+        kwargs["api_key"] = api_key
+
+    if model_cfg.provider == "openrouter":
+        kwargs["base_url"] = OPENROUTER_BASE_URL
+
+    if rate_limiter is not None:
+        kwargs["rate_limiter"] = rate_limiter
+
+    return cls(**kwargs)
