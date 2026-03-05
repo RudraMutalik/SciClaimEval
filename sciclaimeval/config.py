@@ -52,14 +52,20 @@ class LocalModelConfig(BaseModel):
     port: int = 8100
 
 
+class OllamaConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 11434
+
+
 class ModelConfig(BaseModel):
     model_config = {"protected_namespaces": ()}
 
     name: str
-    provider: Literal["openai", "anthropic", "google", "openrouter", "local"]
+    provider: Literal["openai", "anthropic", "google", "openrouter", "local", "ollama"]
     model_id: str
     enabled: bool = True
     local: LocalModelConfig | None = None
+    ollama: OllamaConfig | None = None
 
 
 class InferenceConfig(BaseModel):

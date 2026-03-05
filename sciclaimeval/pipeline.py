@@ -108,6 +108,7 @@ class Pipeline:
             "google": self.config.api_keys.google,
             "openrouter": self.config.api_keys.openrouter,
             "local": "",
+            "ollama": "",
         }
         for mcfg in self.config.enabled_models:
             try:

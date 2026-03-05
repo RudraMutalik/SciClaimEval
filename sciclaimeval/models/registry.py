@@ -20,6 +20,7 @@ _PROVIDER_MAP: dict[str, tuple[str, str]] = {
     "google": (".google_vlm", "GoogleBackend"),
     "openrouter": (".openai_vlm", "OpenAIBackend"),  # OpenAI-compatible API
     "local": (".local_vlm", "LocalVLMBackend"),
+    "ollama": (".ollama_vlm", "OllamaBackend"),
 }
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -59,6 +60,11 @@ def get_backend(
     if model_cfg.provider == "local":
         if model_cfg.local:
             kwargs["port"] = model_cfg.local.port
+    elif model_cfg.provider == "ollama":
+        from ..config import OllamaConfig
+        ollama_cfg = model_cfg.ollama or OllamaConfig()
+        kwargs["host"] = ollama_cfg.host
+        kwargs["port"] = ollama_cfg.port
     else:
         kwargs["api_key"] = api_key
 
