@@ -21,6 +21,7 @@ _PROVIDER_MAP: dict[str, tuple[str, str]] = {
     "openrouter": (".openai_vlm", "OpenAIBackend"),  # OpenAI-compatible API
     "local": (".local_vlm", "LocalVLMBackend"),
     "ollama": (".ollama_vlm", "OllamaBackend"),
+    "pytorch": (".pytorch_vlm", "PyTorchVLMBackend"),
 }
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -65,6 +66,14 @@ def get_backend(
         ollama_cfg = model_cfg.ollama or OllamaConfig()
         kwargs["host"] = ollama_cfg.host
         kwargs["port"] = ollama_cfg.port
+    elif model_cfg.provider == "pytorch":
+        from ..config import PyTorchModelConfig
+        pt_cfg = model_cfg.pytorch or PyTorchModelConfig()
+        kwargs["torch_dtype"] = pt_cfg.torch_dtype
+        kwargs["device_map"] = pt_cfg.device_map
+        kwargs["trust_remote_code"] = pt_cfg.trust_remote_code
+        kwargs["max_memory"] = pt_cfg.max_memory
+        kwargs["attn_implementation"] = pt_cfg.attn_implementation
     else:
         kwargs["api_key"] = api_key
 

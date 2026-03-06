@@ -109,6 +109,7 @@ class Pipeline:
             "openrouter": self.config.api_keys.openrouter,
             "local": "",
             "ollama": "",
+            "pytorch": "",
         }
         for mcfg in self.config.enabled_models:
             try:

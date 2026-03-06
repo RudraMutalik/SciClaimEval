@@ -52,6 +52,14 @@ class LocalModelConfig(BaseModel):
     port: int = 8100
 
 
+class PyTorchModelConfig(BaseModel):
+    torch_dtype: str = "auto"
+    device_map: str = "auto"
+    trust_remote_code: bool = True
+    max_memory: dict[int, str] | None = None
+    attn_implementation: str | None = None
+
+
 class OllamaConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 11434
@@ -61,11 +69,12 @@ class ModelConfig(BaseModel):
     model_config = {"protected_namespaces": ()}
 
     name: str
-    provider: Literal["openai", "anthropic", "google", "openrouter", "local", "ollama"]
+    provider: Literal["openai", "anthropic", "google", "openrouter", "local", "ollama", "pytorch"]
     model_id: str
     enabled: bool = True
     local: LocalModelConfig | None = None
     ollama: OllamaConfig | None = None
+    pytorch: PyTorchModelConfig | None = None
 
 
 class InferenceConfig(BaseModel):

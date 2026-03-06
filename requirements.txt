@@ -21,6 +21,8 @@ google-genai>=1.0
 # Local model serving
 vllm>=0.8;sys_platform=="linux"
 transformers>=4.45
+torch>=2.1
+accelerate>=0.26
 
 # Async
 aiohttp>=3.9
