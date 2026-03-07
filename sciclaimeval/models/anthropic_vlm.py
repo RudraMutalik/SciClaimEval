@@ -44,6 +44,7 @@ class AnthropicBackend(VLMBackend):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         n: int = 1,
+        **kwargs: Any,
     ) -> list[VLMResponse]:
         # Anthropic doesn't support n>1 natively; we issue parallel calls
         content: list[dict[str, Any]] = []

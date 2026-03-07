@@ -92,6 +92,7 @@ class OpenAIBackend(VLMBackend):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         n: int = 1,
+        **kwargs: Any,
     ) -> list[VLMResponse]:
         content: list[dict[str, Any]] = []
         for img_b64 in images:

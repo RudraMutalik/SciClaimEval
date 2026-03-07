@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ class VLMBackend(ABC):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         n: int = 1,
+        on_sample_done: Callable[[], None] | None = None,
     ) -> list[VLMResponse]:
         """Send a multimodal prompt and return *n* responses.
 
@@ -44,6 +46,9 @@ class VLMBackend(ABC):
             Max generation tokens.
         n : int
             Number of independent completions to request.
+        on_sample_done : callable, optional
+            Called after each individual sample completes, useful for
+            progress reporting.
 
         Returns
         -------

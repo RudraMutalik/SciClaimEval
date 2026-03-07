@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -232,24 +233,28 @@ class Pipeline:
         self, payloads: list[PromptPayload], pairs: list[ClaimPair]
     ) -> tuple[list[TaskPrediction], dict[str, SampleResult]]:
         all_results: dict[str, SampleResult] = {}
+        n = self.config.inference.num_samples
+        n_backends = len(self.backends)
+        total_gens = len(payloads) * n * n_backends
 
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
             TimeElapsedColumn(), console=console,
         ) as progress:
-            task = progress.add_task("Task 1 (independent)", total=len(payloads))
+            task = progress.add_task("Task 1 (independent)", total=total_gens)
 
             sem = asyncio.Semaphore(self.config.inference.max_concurrency)
 
             async def _process(payload: PromptPayload) -> None:
                 async with sem:
                     claim_id = payload.claim_ids[0]
-                    responses = await self._query_all_backends(payload)
+                    responses = await self._query_all_backends(
+                        payload, on_sample_done=lambda: progress.advance(task),
+                    )
                     if claim_id not in all_results:
                         all_results[claim_id] = SampleResult(claim_id=claim_id)
                     all_results[claim_id].responses.extend(responses)
-                    progress.advance(task)
 
             await asyncio.gather(*[_process(p) for p in payloads])
 
@@ -260,19 +265,24 @@ class Pipeline:
     ) -> tuple[list[TaskPrediction], dict[str, SampleResult]]:
         joint_results: dict[tuple[str, str], SampleResult] = {}
         independent_results: dict[str, SampleResult] = {}
+        n = self.config.inference.num_samples
+        n_backends = len(self.backends)
+        total_gens = len(payloads) * n * n_backends
 
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
             TimeElapsedColumn(), console=console,
         ) as progress:
-            task = progress.add_task("Task 1 (joint pair)", total=len(payloads))
+            task = progress.add_task("Task 1 (joint pair)", total=total_gens)
 
             sem = asyncio.Semaphore(self.config.inference.max_concurrency)
 
             async def _process(payload: PromptPayload) -> None:
                 async with sem:
-                    responses = await self._query_all_backends(payload)
+                    responses = await self._query_all_backends(
+                        payload, on_sample_done=lambda: progress.advance(task),
+                    )
                     if len(payload.claim_ids) == 2:
                         key = (payload.claim_ids[0], payload.claim_ids[1])
                         if key not in joint_results:
@@ -283,7 +293,6 @@ class Pipeline:
                         if cid not in independent_results:
                             independent_results[cid] = SampleResult(claim_id=cid)
                         independent_results[cid].responses.extend(responses)
-                    progress.advance(task)
 
             await asyncio.gather(*[_process(p) for p in payloads])
 
@@ -307,13 +316,18 @@ class Pipeline:
         all_results: dict[str, SampleResult] = {}
         sem = asyncio.Semaphore(self.config.inference.max_concurrency)
 
+        n = self.config.inference.num_samples
+        n_backends = len(self.backends)
+        # Each claim: 1 parse generation + n*backends verify generations
+        total_gens = len(parse_payloads) * (1 + n * n_backends)
+
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
             TimeElapsedColumn(), console=console,
         ) as progress:
             task = progress.add_task(
-                "Task 1 (decomposition)", total=len(parse_payloads)
+                "Task 1 (decomposition)", total=total_gens
             )
 
             async def _process(parse_p: PromptPayload, verify_p: PromptPayload) -> None:
@@ -327,6 +341,7 @@ class Pipeline:
                         temperature=0.3,
                         max_tokens=self.config.inference.max_tokens,
                         n=1,
+                        on_sample_done=lambda: progress.advance(task),
                     )
                     parsed_evidence = (
                         parse_responses[0].raw_response if parse_responses else ""
@@ -343,11 +358,12 @@ class Pipeline:
                         task=1,
                     )
 
-                    responses = await self._query_all_backends(verify_p_filled)
+                    responses = await self._query_all_backends(
+                        verify_p_filled, on_sample_done=lambda: progress.advance(task),
+                    )
                     if claim_id not in all_results:
                         all_results[claim_id] = SampleResult(claim_id=claim_id)
                     all_results[claim_id].responses.extend(responses)
-                    progress.advance(task)
 
             await asyncio.gather(
                 *[_process(pp, vp) for pp, vp in zip(parse_payloads, verify_payloads)]
@@ -368,22 +384,26 @@ class Pipeline:
 
         all_results: dict[str, SampleResult] = {}
         sem = asyncio.Semaphore(self.config.inference.max_concurrency)
+        n = self.config.inference.num_samples
+        n_backends = len(self.backends)
+        total_gens = len(payloads) * n * n_backends
 
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
             TimeElapsedColumn(), console=console,
         ) as progress:
-            task = progress.add_task("Task 2", total=len(payloads))
+            task = progress.add_task("Task 2", total=total_gens)
 
             async def _process(payload: PromptPayload) -> None:
                 async with sem:
                     sample_id = payload.claim_ids[0]
-                    responses = await self._query_all_backends(payload)
+                    responses = await self._query_all_backends(
+                        payload, on_sample_done=lambda: progress.advance(task),
+                    )
                     if sample_id not in all_results:
                         all_results[sample_id] = SampleResult(claim_id=sample_id)
                     all_results[sample_id].responses.extend(responses)
-                    progress.advance(task)
 
             await asyncio.gather(*[_process(p) for p in payloads])
 
@@ -394,7 +414,9 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     async def _query_all_backends(
-        self, payload: PromptPayload
+        self,
+        payload: PromptPayload,
+        on_sample_done: Callable[[], None] | None = None,
     ) -> list[VLMResponse]:
         """Query all enabled backends with self-consistency sampling."""
         n = self.config.inference.num_samples
@@ -409,6 +431,7 @@ class Pipeline:
                     temperature=self.config.inference.temperature,
                     max_tokens=self.config.inference.max_tokens,
                     n=n,
+                    on_sample_done=on_sample_done,
                 )
             except Exception:
                 logger.error(

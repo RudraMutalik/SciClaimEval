@@ -49,6 +49,7 @@ class GoogleBackend(VLMBackend):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         n: int = 1,
+        **kwargs: Any,
     ) -> list[VLMResponse]:
         from google.genai import types as genai_types
 
