@@ -243,20 +243,45 @@ class Pipeline:
             TimeElapsedColumn(), console=console,
         ) as progress:
             task = progress.add_task("Task 1 (independent)", total=total_gens)
+            advance = lambda: progress.advance(task)
 
-            sem = asyncio.Semaphore(self.config.inference.max_concurrency)
+            batching_backends = [b for b in self.backends if b.supports_batching]
+            api_backends = [b for b in self.backends if not b.supports_batching]
 
-            async def _process(payload: PromptPayload) -> None:
-                async with sem:
-                    claim_id = payload.claim_ids[0]
-                    responses = await self._query_all_backends(
-                        payload, on_sample_done=lambda: progress.advance(task),
+            # --- Batching backends: chunk payloads and call query_batch ---
+            for backend in batching_backends:
+                batch_size = self.config.inference.batch_size
+                for i in range(0, len(payloads), batch_size):
+                    chunk = payloads[i:i + batch_size]
+                    prompts = [(p.text_prompt, p.images_b64) for p in chunk]
+                    batch_responses = await backend.query_batch(
+                        prompts,
+                        temperature=self.config.inference.temperature,
+                        max_tokens=self.config.inference.max_tokens,
+                        n=n,
+                        on_sample_done=advance,
                     )
-                    if claim_id not in all_results:
-                        all_results[claim_id] = SampleResult(claim_id=claim_id)
-                    all_results[claim_id].responses.extend(responses)
+                    for payload, responses in zip(chunk, batch_responses):
+                        cid = payload.claim_ids[0]
+                        if cid not in all_results:
+                            all_results[cid] = SampleResult(claim_id=cid)
+                        all_results[cid].responses.extend(responses)
 
-            await asyncio.gather(*[_process(p) for p in payloads])
+            # --- API backends: concurrent per-payload dispatch ---
+            if api_backends:
+                sem = asyncio.Semaphore(self.config.inference.max_concurrency)
+
+                async def _process(payload: PromptPayload) -> None:
+                    async with sem:
+                        claim_id = payload.claim_ids[0]
+                        responses = await self._query_backends(
+                            api_backends, payload, on_sample_done=advance,
+                        )
+                        if claim_id not in all_results:
+                            all_results[claim_id] = SampleResult(claim_id=claim_id)
+                        all_results[claim_id].responses.extend(responses)
+
+                await asyncio.gather(*[_process(p) for p in payloads])
 
         return self.aggregator.aggregate_task1(all_results, pairs), all_results
 
@@ -269,32 +294,57 @@ class Pipeline:
         n_backends = len(self.backends)
         total_gens = len(payloads) * n * n_backends
 
+        def _store(payload: PromptPayload, responses: list[VLMResponse]) -> None:
+            if len(payload.claim_ids) == 2:
+                key = (payload.claim_ids[0], payload.claim_ids[1])
+                if key not in joint_results:
+                    joint_results[key] = SampleResult(claim_id=f"{key[0]}|{key[1]}")
+                joint_results[key].responses.extend(responses)
+            else:
+                cid = payload.claim_ids[0]
+                if cid not in independent_results:
+                    independent_results[cid] = SampleResult(claim_id=cid)
+                independent_results[cid].responses.extend(responses)
+
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
             TimeElapsedColumn(), console=console,
         ) as progress:
             task = progress.add_task("Task 1 (joint pair)", total=total_gens)
+            advance = lambda: progress.advance(task)
 
-            sem = asyncio.Semaphore(self.config.inference.max_concurrency)
+            batching_backends = [b for b in self.backends if b.supports_batching]
+            api_backends = [b for b in self.backends if not b.supports_batching]
 
-            async def _process(payload: PromptPayload) -> None:
-                async with sem:
-                    responses = await self._query_all_backends(
-                        payload, on_sample_done=lambda: progress.advance(task),
+            # --- Batching backends ---
+            for backend in batching_backends:
+                batch_size = self.config.inference.batch_size
+                for i in range(0, len(payloads), batch_size):
+                    chunk = payloads[i:i + batch_size]
+                    prompts = [(p.text_prompt, p.images_b64) for p in chunk]
+                    batch_responses = await backend.query_batch(
+                        prompts,
+                        temperature=self.config.inference.temperature,
+                        max_tokens=self.config.inference.max_tokens,
+                        n=n,
+                        on_sample_done=advance,
                     )
-                    if len(payload.claim_ids) == 2:
-                        key = (payload.claim_ids[0], payload.claim_ids[1])
-                        if key not in joint_results:
-                            joint_results[key] = SampleResult(claim_id=f"{key[0]}|{key[1]}")
-                        joint_results[key].responses.extend(responses)
-                    else:
-                        cid = payload.claim_ids[0]
-                        if cid not in independent_results:
-                            independent_results[cid] = SampleResult(claim_id=cid)
-                        independent_results[cid].responses.extend(responses)
+                    for payload, responses in zip(chunk, batch_responses):
+                        _store(payload, responses)
 
-            await asyncio.gather(*[_process(p) for p in payloads])
+            # --- API backends ---
+            if api_backends:
+                sem = asyncio.Semaphore(self.config.inference.max_concurrency)
+
+                async def _process(payload: PromptPayload) -> None:
+                    async with sem:
+                        responses = await self._query_backends(
+                            api_backends, payload, on_sample_done=advance,
+                        )
+                        _store(payload, responses)
+
+                await asyncio.gather(*[_process(p) for p in payloads])
 
         # Split joint results into per-claim results
         per_claim = self.aggregator.split_joint_pair_results(joint_results)
@@ -383,7 +433,6 @@ class Pipeline:
         console.print(f"  Claims: {len(claims)}  |  Payloads: {len(payloads)}")
 
         all_results: dict[str, SampleResult] = {}
-        sem = asyncio.Semaphore(self.config.inference.max_concurrency)
         n = self.config.inference.num_samples
         n_backends = len(self.backends)
         total_gens = len(payloads) * n * n_backends
@@ -394,18 +443,45 @@ class Pipeline:
             TimeElapsedColumn(), console=console,
         ) as progress:
             task = progress.add_task("Task 2", total=total_gens)
+            advance = lambda: progress.advance(task)
 
-            async def _process(payload: PromptPayload) -> None:
-                async with sem:
-                    sample_id = payload.claim_ids[0]
-                    responses = await self._query_all_backends(
-                        payload, on_sample_done=lambda: progress.advance(task),
+            batching_backends = [b for b in self.backends if b.supports_batching]
+            api_backends = [b for b in self.backends if not b.supports_batching]
+
+            # --- Batching backends ---
+            for backend in batching_backends:
+                batch_size = self.config.inference.batch_size
+                for i in range(0, len(payloads), batch_size):
+                    chunk = payloads[i:i + batch_size]
+                    prompts = [(p.text_prompt, p.images_b64) for p in chunk]
+                    batch_responses = await backend.query_batch(
+                        prompts,
+                        temperature=self.config.inference.temperature,
+                        max_tokens=self.config.inference.max_tokens,
+                        n=n,
+                        on_sample_done=advance,
                     )
-                    if sample_id not in all_results:
-                        all_results[sample_id] = SampleResult(claim_id=sample_id)
-                    all_results[sample_id].responses.extend(responses)
+                    for payload, responses in zip(chunk, batch_responses):
+                        sid = payload.claim_ids[0]
+                        if sid not in all_results:
+                            all_results[sid] = SampleResult(claim_id=sid)
+                        all_results[sid].responses.extend(responses)
 
-            await asyncio.gather(*[_process(p) for p in payloads])
+            # --- API backends ---
+            if api_backends:
+                sem = asyncio.Semaphore(self.config.inference.max_concurrency)
+
+                async def _process(payload: PromptPayload) -> None:
+                    async with sem:
+                        sample_id = payload.claim_ids[0]
+                        responses = await self._query_backends(
+                            api_backends, payload, on_sample_done=advance,
+                        )
+                        if sample_id not in all_results:
+                            all_results[sample_id] = SampleResult(claim_id=sample_id)
+                        all_results[sample_id].responses.extend(responses)
+
+                await asyncio.gather(*[_process(p) for p in payloads])
 
         return self.aggregator.aggregate_task2(all_results), claims, all_results
 
@@ -419,12 +495,21 @@ class Pipeline:
         on_sample_done: Callable[[], None] | None = None,
     ) -> list[VLMResponse]:
         """Query all enabled backends with self-consistency sampling."""
+        return await self._query_backends(
+            self.backends, payload, on_sample_done=on_sample_done,
+        )
+
+    async def _query_backends(
+        self,
+        backends: list[VLMBackend],
+        payload: PromptPayload,
+        on_sample_done: Callable[[], None] | None = None,
+    ) -> list[VLMResponse]:
+        """Query a specific list of backends with self-consistency sampling."""
         n = self.config.inference.num_samples
 
         async def _query_backend(backend: VLMBackend) -> list[VLMResponse]:
             try:
-                # Some APIs support n>1 natively; others will issue
-                # parallel calls internally.
                 return await backend.query(
                     payload.text_prompt,
                     payload.images_b64,
@@ -442,7 +527,7 @@ class Pipeline:
                 )
                 return []
 
-        tasks = [_query_backend(b) for b in self.backends]
+        tasks = [_query_backend(b) for b in backends]
         results = await asyncio.gather(*tasks)
         flat: list[VLMResponse] = []
         for r in results:

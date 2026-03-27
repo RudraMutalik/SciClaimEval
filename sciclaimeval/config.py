@@ -84,6 +84,7 @@ class InferenceConfig(BaseModel):
     max_concurrency: int = 16
     max_retries: int = 5
     retry_base_delay: float = 1.0
+    batch_size: int = 4  # Batch size for PyTorch backends (tune per GPU VRAM)
 
 
 class EvidenceConfig(BaseModel):

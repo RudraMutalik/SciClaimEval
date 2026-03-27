@@ -57,6 +57,50 @@ class VLMBackend(ABC):
         """
         ...
 
+    async def query_batch(
+        self,
+        prompts: list[tuple[str, list[str]]],
+        *,
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+        n: int = 1,
+        on_sample_done: Callable[[], None] | None = None,
+    ) -> list[list[VLMResponse]]:
+        """Batched inference over multiple prompts.
+
+        Parameters
+        ----------
+        prompts : list[tuple[str, list[str]]]
+            Each element is ``(text_prompt, images_b64)``.
+        temperature, max_tokens, n, on_sample_done :
+            Same semantics as :meth:`query`.
+
+        Returns
+        -------
+        list[list[VLMResponse]]
+            One inner list of *n* ``VLMResponse`` objects per prompt.
+
+        The default implementation calls :meth:`query` sequentially.
+        Backends that benefit from true batching (e.g. PyTorch) should
+        override this method.
+        """
+        results: list[list[VLMResponse]] = []
+        for text, imgs in prompts:
+            resp = await self.query(
+                text, imgs,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                n=n,
+                on_sample_done=on_sample_done,
+            )
+            results.append(resp)
+        return results
+
+    @property
+    def supports_batching(self) -> bool:
+        """Return True if this backend efficiently supports batched inference."""
+        return False
+
     # ------------------------------------------------------------------
     # Utility helpers available to all backends
     # ------------------------------------------------------------------

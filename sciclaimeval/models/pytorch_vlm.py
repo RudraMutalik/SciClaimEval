@@ -94,6 +94,11 @@ def _get_or_load_model(
         processor = AutoProcessor.from_pretrained(
             model_id, trust_remote_code=trust_remote_code
         )
+        # Decoder-only models require left-padding for correct batched generation.
+        if hasattr(processor, "tokenizer"):
+            processor.tokenizer.padding_side = "left"
+        elif hasattr(processor, "padding_side"):
+            processor.padding_side = "left"
 
         n_gpus = torch.cuda.device_count()
         logger.info(
@@ -163,6 +168,11 @@ class PyTorchVLMBackend(VLMBackend):
         if cls._generate_lock is None:
             cls._generate_lock = asyncio.Lock()
         return cls._generate_lock
+
+    @property
+    def supports_batching(self) -> bool:
+        """PyTorch backends support true batched inference."""
+        return True
 
     # ------------------------------------------------------------------
     # Query
@@ -327,6 +337,158 @@ class PyTorchVLMBackend(VLMBackend):
             padding=True,
         )
         return inputs
+
+    # ------------------------------------------------------------------
+    # Batched query
+    # ------------------------------------------------------------------
+
+    async def query_batch(
+        self,
+        prompts: list[tuple[str, list[str]]],
+        *,
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+        n: int = 1,
+        on_sample_done: Callable[[], None] | None = None,
+    ) -> list[list[VLMResponse]]:
+        """Batched generation — one ``model.generate()`` call per batch."""
+        batch_pil = [
+            [self._b64_to_pil(b) for b in imgs] for _, imgs in prompts
+        ]
+        batch_texts = [text for text, _ in prompts]
+
+        all_results: list[list[VLMResponse]] = [[] for _ in prompts]
+        for sample_i in range(n):
+            try:
+                raw_outputs = await self._generate_batch(
+                    batch_texts, batch_pil,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except Exception:
+                logger.error(
+                    "[%s] Batch generation failed (sample %d/%d)",
+                    self.model_name, sample_i + 1, n,
+                    exc_info=True,
+                )
+                if on_sample_done:
+                    for _ in prompts:
+                        on_sample_done()
+                continue
+
+            for i, raw in enumerate(raw_outputs):
+                self._total_generated += 1
+                label, confidence, reasoning = parse_vlm_response(raw)
+                all_results[i].append(
+                    VLMResponse(
+                        model_name=self.model_name,
+                        predicted_label=label,
+                        confidence=confidence,
+                        reasoning=reasoning,
+                        raw_response=raw,
+                    )
+                )
+                if on_sample_done:
+                    on_sample_done()
+
+        return all_results
+
+    # ------------------------------------------------------------------
+    # Internal batched generation
+    # ------------------------------------------------------------------
+
+    async def _generate_batch(
+        self,
+        text_prompts: list[str],
+        batch_pil_images: list[list[Image.Image]],
+        *,
+        temperature: float,
+        max_tokens: int,
+    ) -> list[str]:
+        """Run a batched generation, serialised through _generate_lock."""
+        lock = self._get_lock()
+        async with lock:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                _gpu_executor,
+                self._generate_batch_sync,
+                text_prompts, batch_pil_images, temperature, max_tokens,
+            )
+
+    def _generate_batch_sync(
+        self,
+        text_prompts: list[str],
+        batch_pil_images: list[list[Image.Image]],
+        temperature: float,
+        max_tokens: int,
+    ) -> list[str]:
+        """Synchronous batched generation on the loaded model."""
+        t0 = time.perf_counter()
+        batch_size = len(text_prompts)
+
+        # Build per-example inputs via the chat template path, falling
+        # back to raw text+image placeholders.
+        formatted_texts: list[str] = []
+        all_images: list[Image.Image] = []
+        for text, pil_images in zip(text_prompts, batch_pil_images):
+            try:
+                content: list[dict[str, Any]] = []
+                for img in pil_images:
+                    content.append({"type": "image", "image": img})
+                content.append({"type": "text", "text": text})
+                messages = [{"role": "user", "content": content}]
+                formatted = self._processor.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
+            except Exception:
+                image_placeholders = "".join("<image>" for _ in pil_images)
+                formatted = f"{image_placeholders}{text}"
+            formatted_texts.append(formatted)
+            all_images.extend(pil_images)
+
+        inputs = self._processor(
+            text=formatted_texts,
+            images=all_images if all_images else None,
+            return_tensors="pt",
+            padding=True,
+        )
+
+        device = next(self._model.parameters()).device
+        inputs = {
+            k: v.to(device) if hasattr(v, "to") else v
+            for k, v in inputs.items()
+        }
+
+        gen_kwargs: dict[str, Any] = {"max_new_tokens": max_tokens}
+        if temperature > 0:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = temperature
+        else:
+            gen_kwargs["do_sample"] = False
+
+        with torch.inference_mode():
+            output_ids = self._model.generate(**inputs, **gen_kwargs)
+
+        # Decode each sequence, stripping the shared input-length prefix
+        input_len = inputs.get("input_ids", torch.tensor([])).shape[-1]
+        results: list[str] = []
+        total_tokens = 0
+        for i in range(batch_size):
+            gen_ids = output_ids[i][input_len:]
+            total_tokens += len(gen_ids)
+            text_out: str = self._processor.decode(
+                gen_ids, skip_special_tokens=True
+            )
+            results.append(text_out.strip())
+
+        elapsed = time.perf_counter() - t0
+        logger.info(
+            "[%s] Batch of %d: generated %d tokens in %.1fs (%.1f tok/s)",
+            self.model_id, batch_size, total_tokens, elapsed,
+            total_tokens / elapsed if elapsed > 0 else 0,
+        )
+
+        return results
 
     # ------------------------------------------------------------------
     # Helpers
