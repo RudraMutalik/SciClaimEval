@@ -182,6 +182,60 @@ class EnsembleAggregator:
         return predictions
 
     # ------------------------------------------------------------------
+    # Task 2 — Dual verify aggregation
+    # ------------------------------------------------------------------
+
+    def aggregate_task2_from_dual_verify(
+        self,
+        evi1_results: dict[str, SampleResult],
+        evi2_results: dict[str, SampleResult],
+    ) -> list[TaskPrediction]:
+        """Aggregate Task 2 from two sets of Task-1-style Supported/Refuted responses.
+
+        For each sample, the evidence with a higher weighted "Supported" score
+        is predicted as the original.
+        """
+        predictions: list[TaskPrediction] = []
+        all_sample_ids = set(evi1_results) | set(evi2_results)
+
+        for sample_id in sorted(all_sample_ids):
+            score_1 = self._supported_score(
+                evi1_results.get(sample_id, SampleResult(claim_id=sample_id)).responses
+            )
+            score_2 = self._supported_score(
+                evi2_results.get(sample_id, SampleResult(claim_id=sample_id)).responses
+            )
+
+            if score_1 >= score_2:
+                pred_label = "evidence_id_1"
+                confidence = score_1
+            else:
+                pred_label = "evidence_id_2"
+                confidence = score_2
+
+            predictions.append(TaskPrediction(
+                id_field="sample_id",
+                id_value=sample_id,
+                pred_label=pred_label,
+                score=confidence,
+            ))
+        return predictions
+
+    def _supported_score(self, responses: list[VLMResponse]) -> float:
+        """Compute the weighted 'Supported' proportion from Task-1 responses."""
+        if not responses:
+            return 0.0
+        supported_weight = 0.0
+        total_weight = 0.0
+        for resp in responses:
+            label = self._normalise_label(resp.predicted_label, {"Supported", "Refuted"})
+            weight = self._get_weight(resp)
+            total_weight += weight
+            if label == "Supported":
+                supported_weight += weight
+        return supported_weight / total_weight if total_weight > 0 else 0.0
+
+    # ------------------------------------------------------------------
     # Core aggregation logic
     # ------------------------------------------------------------------
 

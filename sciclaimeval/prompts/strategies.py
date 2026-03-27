@@ -28,6 +28,7 @@ class PromptPayload:
     # Metadata for result mapping
     claim_ids: list[str] = field(default_factory=list)
     task: int = 1
+    sub_id: str = ""  # "evi1" or "evi2" for dual_verify Task 2 strategy
 
 
 class PromptStrategy:
@@ -112,12 +113,57 @@ class PromptStrategy:
     # Task 2
     # ------------------------------------------------------------------
 
-    def prepare_task2(self, claims: list[Claim]) -> list[PromptPayload]:
+    def prepare_task2(
+        self, claims: list[Claim], *, task2_strategy: str = "direct",
+    ) -> list[PromptPayload]:
+        if task2_strategy == "dual_verify":
+            return self._prepare_task2_dual_verify(claims)
         payloads: list[PromptPayload] = []
         for claim in claims:
             payload = self._build_task2_payload(claim)
             if payload:
                 payloads.append(payload)
+        return payloads
+
+    def _prepare_task2_dual_verify(
+        self, claims: list[Claim],
+    ) -> list[PromptPayload]:
+        """Generate two Task-1-style verification payloads per Task 2 sample.
+
+        Each evidence image is evaluated independently with the claim using the
+        Task 1 independent template.  The evidence that gets a stronger
+        "Supported" signal is predicted as the original.
+        """
+        payloads: list[PromptPayload] = []
+        for claim in claims:
+            sample_id = claim.sample_id or claim.claim_id
+            for evi_key, evi_path in [
+                ("evi1", claim.resolved_evi_1_path),
+                ("evi2", claim.resolved_evi_2_path),
+            ]:
+                img_b64 = self._load_image(evi_path)
+                if img_b64 is None:
+                    logger.warning("Cannot load %s for %s", evi_key, sample_id)
+                    continue
+
+                context = self.context_router.get_context(claim)
+                structured = self._get_structured_table(claim)
+
+                prompt = PromptBuilder.build_task1_independent(
+                    claim=claim.claim,
+                    evi_type=claim.evi_type,
+                    caption=claim.caption,
+                    context=context,
+                    structured_table=structured,
+                    chain_of_thought=self.cot,
+                )
+                payloads.append(PromptPayload(
+                    text_prompt=prompt,
+                    images_b64=[img_b64],
+                    claim_ids=[sample_id],
+                    task=2,
+                    sub_id=evi_key,
+                ))
         return payloads
 
     # ------------------------------------------------------------------

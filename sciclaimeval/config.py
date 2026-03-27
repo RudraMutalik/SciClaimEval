@@ -84,6 +84,7 @@ class InferenceConfig(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 2048
     max_concurrency: int = 16
+    rate_limit: int = 200  # Max API requests per minute (shared across backends)
     max_retries: int = 5
     retry_base_delay: float = 1.0
     batch_size: int = 4  # Batch size for PyTorch backends (tune per GPU VRAM)
@@ -97,6 +98,7 @@ class EvidenceConfig(BaseModel):
 
 class PromptingConfig(BaseModel):
     strategy: Literal["joint_pair", "independent", "decomposition"] = "joint_pair"
+    task2_strategy: Literal["direct", "dual_verify"] = "dual_verify"
     chain_of_thought: bool = True
     few_shot_k: int = 3
 

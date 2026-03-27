@@ -125,7 +125,9 @@ class Pipeline:
         self.cache = ResultCache(
             config.cache.dir, enabled=config.cache.enabled,
         )
-        self._rate_limiter = AsyncRateLimiter(max_per_minute=18)
+        self._rate_limiter = AsyncRateLimiter(
+            max_per_minute=config.inference.rate_limit,
+        )
         self._vllm_manager = VLLMServerManager()
         self._start_local_servers()
         self.backends: list[VLMBackend] = self._init_backends()
@@ -577,11 +579,14 @@ class Pipeline:
         self,
     ) -> tuple[list[TaskPrediction], list[Claim], dict[str, SampleResult]]:
         claims = self.loader.load_task2()
+        task2_strategy = self.config.prompting.task2_strategy
 
         # Cache-aware limit: prefer uncached samples
         limit = self.config.data.limit
         if limit and limit < len(claims):
-            payloads_all = self.strategy.prepare_task2(claims)
+            payloads_all = self.strategy.prepare_task2(
+                claims, task2_strategy=task2_strategy,
+            )
             cached_ids = self._fully_cached_claim_ids(payloads_all)
             uncached = [c for c in claims if c.sample_id not in cached_ids]
             cached_claims = [c for c in claims if c.sample_id in cached_ids]
@@ -591,6 +596,9 @@ class Pipeline:
                 f"  [yellow]Limit: {limit} samples "
                 f"({n_uncached} uncached, {limit - n_uncached} cached)[/yellow]"
             )
+
+        if task2_strategy == "dual_verify":
+            return await self._run_task2_dual_verify(claims)
 
         payloads = self.strategy.prepare_task2(claims)
         console.print(f"  Claims: {len(claims)}  |  Payloads: {len(payloads)}")
@@ -672,6 +680,127 @@ class Pipeline:
                 await asyncio.gather(*[_process(p) for p in payloads])
 
         return self.aggregator.aggregate_task2(all_results), claims, all_results
+
+    async def _run_task2_dual_verify(
+        self, claims: list[Claim],
+    ) -> tuple[list[TaskPrediction], list[Claim], dict[str, SampleResult]]:
+        """Run Task 2 by evaluating each evidence independently as a Task 1
+        claim-verification problem, then picking the evidence with the
+        stronger 'Supported' signal."""
+        payloads = self.strategy.prepare_task2(
+            claims, task2_strategy="dual_verify",
+        )
+
+        console.print(
+            f"  Claims: {len(claims)}  |  "
+            f"Sub-payloads: {len(payloads)} "
+            f"({len([p for p in payloads if p.sub_id == 'evi1'])} evi1 "
+            f"+ {len([p for p in payloads if p.sub_id == 'evi2'])} evi2)"
+        )
+
+        evi1_results: dict[str, SampleResult] = {}
+        evi2_results: dict[str, SampleResult] = {}
+        n = self.config.inference.num_samples
+        n_backends = len(self.backends)
+        total_gens = len(payloads) * n * n_backends
+
+        eta = ETATracker(total_gens)
+
+        def _target_dict(payload: PromptPayload) -> dict[str, SampleResult]:
+            return evi1_results if payload.sub_id == "evi1" else evi2_results
+
+        with Progress(
+            SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+            BarColumn(), TextColumn("{task.completed}/{task.total}"),
+            TimeElapsedColumn(), ETAColumn(eta), console=console,
+        ) as progress:
+            task = progress.add_task("Task 2 (dual verify)", total=total_gens)
+
+            def advance_api() -> None:
+                eta.mark_api()
+                progress.advance(task)
+
+            def advance_cached() -> None:
+                eta.mark_cached()
+                progress.advance(task)
+
+            batching_backends = [b for b in self.backends if b.supports_batching]
+            api_backends = [b for b in self.backends if not b.supports_batching]
+
+            # --- Batching backends ---
+            for backend in batching_backends:
+                uncached_payloads: list[PromptPayload] = []
+                for payload in payloads:
+                    cached = self._cache_lookup_for_backend(backend, payload)
+                    if cached is not None and len(cached) >= n:
+                        target = _target_dict(payload)
+                        sid = payload.claim_ids[0]
+                        if sid not in target:
+                            target[sid] = SampleResult(claim_id=sid)
+                        target[sid].responses.extend(cached[:n])
+                        for _ in range(n):
+                            advance_cached()
+                    else:
+                        uncached_payloads.append(payload)
+
+                batch_size = self.config.inference.batch_size
+                for i in range(0, len(uncached_payloads), batch_size):
+                    chunk = uncached_payloads[i:i + batch_size]
+                    prompts = [(p.text_prompt, p.images_b64) for p in chunk]
+                    batch_responses = await backend.query_batch(
+                        prompts,
+                        temperature=self.config.inference.temperature,
+                        max_tokens=self.config.inference.max_tokens,
+                        n=n,
+                        on_sample_done=advance_api,
+                    )
+                    for payload, responses in zip(chunk, batch_responses):
+                        self._cache_store_for_backend(backend, payload, responses)
+                        target = _target_dict(payload)
+                        sid = payload.claim_ids[0]
+                        if sid not in target:
+                            target[sid] = SampleResult(claim_id=sid)
+                        target[sid].responses.extend(responses)
+
+            # --- API backends ---
+            if api_backends:
+                sem = asyncio.Semaphore(self.config.inference.max_concurrency)
+
+                async def _process(payload: PromptPayload) -> None:
+                    async with sem:
+                        sample_id = payload.claim_ids[0]
+                        responses = await self._query_backends(
+                            api_backends, payload,
+                            on_sample_done=advance_api,
+                            on_cached_done=advance_cached,
+                        )
+                        target = _target_dict(payload)
+                        if sample_id not in target:
+                            target[sample_id] = SampleResult(claim_id=sample_id)
+                        target[sample_id].responses.extend(responses)
+
+                await asyncio.gather(*[_process(p) for p in payloads])
+
+        preds = self.aggregator.aggregate_task2_from_dual_verify(
+            evi1_results, evi2_results,
+        )
+
+        # Merge results for detailed logging (prefix labels with evi slot)
+        merged_results: dict[str, SampleResult] = {}
+        for sid in set(evi1_results) | set(evi2_results):
+            merged_results[sid] = SampleResult(claim_id=sid)
+            for tag, src in [("evi1", evi1_results), ("evi2", evi2_results)]:
+                if sid in src:
+                    for r in src[sid].responses:
+                        merged_results[sid].responses.append(VLMResponse(
+                            model_name=r.model_name,
+                            predicted_label=f"{tag}:{r.predicted_label}",
+                            confidence=r.confidence,
+                            reasoning=r.reasoning,
+                            raw_response=r.raw_response,
+                        ))
+
+        return preds, claims, merged_results
 
     # ------------------------------------------------------------------
     # Query helpers
@@ -930,9 +1059,12 @@ class Pipeline:
                 limit = self.config.data.limit
                 if limit and limit < len(claims):
                     claims = claims[:limit]
-                payloads = self.strategy.prepare_task2(claims)
+                payloads = self.strategy.prepare_task2(
+                    claims, task2_strategy=self.config.prompting.task2_strategy,
+                )
                 console.print(
                     f"  Claims: {len(claims)}  |  Payloads: {len(payloads)}"
+                    f"  |  Strategy: {self.config.prompting.task2_strategy}"
                 )
 
             for mcfg in self.config.enabled_models:
