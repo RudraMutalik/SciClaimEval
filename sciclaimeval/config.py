@@ -26,6 +26,7 @@ class APIKeysConfig(BaseModel):
     anthropic: str = ""
     google: str = ""
     openrouter: str = ""
+    grok: str = ""
 
     @model_validator(mode="after")
     def _fill_from_env(self) -> "APIKeysConfig":
@@ -34,6 +35,7 @@ class APIKeysConfig(BaseModel):
             "anthropic": "SCICLAIMEVAL_ANTHROPIC_API_KEY",
             "google": "SCICLAIMEVAL_GOOGLE_API_KEY",
             "openrouter": "SCICLAIMEVAL_OPENROUTER_API_KEY",
+            "grok": "SCICLAIMEVAL_GROK_API_KEY",
         }
         for field_name, env_var in env_map.items():
             if not getattr(self, field_name):
@@ -69,7 +71,7 @@ class ModelConfig(BaseModel):
     model_config = {"protected_namespaces": ()}
 
     name: str
-    provider: Literal["openai", "anthropic", "google", "openrouter", "local", "ollama", "pytorch"]
+    provider: Literal["openai", "anthropic", "google", "openrouter", "grok", "local", "ollama", "pytorch"]
     model_id: str
     enabled: bool = True
     local: LocalModelConfig | None = None
@@ -106,6 +108,11 @@ class EnsembleConfig(BaseModel):
     pair_consistency: bool = True
 
 
+class CacheConfig(BaseModel):
+    enabled: bool = True
+    dir: str = "./cache"
+
+
 class OutputConfig(BaseModel):
     dir: str = "./results"
     include_scores: bool = True
@@ -120,6 +127,7 @@ class Config(BaseModel):
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
     prompting: PromptingConfig = Field(default_factory=PromptingConfig)
     ensemble: EnsembleConfig = Field(default_factory=EnsembleConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
 
     @property

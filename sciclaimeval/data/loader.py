@@ -33,9 +33,6 @@ class DataLoader:
         path = self._resolve_json(json_path, task=1)
         raw = self._read_json(path)
         claims = [self._parse_claim(entry) for entry in raw]
-        if self.config.data.limit:
-            claims = claims[: self.config.data.limit]
-            logger.info("Limited to %d claims (--limit %d)", len(claims), self.config.data.limit)
         logger.info("Loaded %d claims for Task 1 from %s", len(claims), path)
         return claims
 
@@ -44,9 +41,6 @@ class DataLoader:
         path = self._resolve_json(json_path, task=2)
         raw = self._read_json(path)
         claims = [self._parse_claim(entry, task2=True) for entry in raw]
-        if self.config.data.limit:
-            claims = claims[: self.config.data.limit]
-            logger.info("Limited to %d samples (--limit %d)", len(claims), self.config.data.limit)
         logger.info("Loaded %d claims for Task 2 from %s", len(claims), path)
         return claims
 

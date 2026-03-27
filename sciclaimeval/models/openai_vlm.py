@@ -92,7 +92,7 @@ class OpenAIBackend(VLMBackend):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         n: int = 1,
-        **kwargs: Any,
+        on_sample_done: Any | None = None,
     ) -> list[VLMResponse]:
         content: list[dict[str, Any]] = []
         for img_b64 in images:
@@ -126,6 +126,8 @@ class OpenAIBackend(VLMBackend):
                         raw_response=raw,
                     )
                 )
+            if on_sample_done:
+                on_sample_done()
         return results
 
     @staticmethod

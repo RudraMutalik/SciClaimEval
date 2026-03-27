@@ -49,7 +49,7 @@ class GoogleBackend(VLMBackend):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         n: int = 1,
-        **kwargs: Any,
+        on_sample_done: Any | None = None,
     ) -> list[VLMResponse]:
         from google.genai import types as genai_types
 
@@ -97,6 +97,8 @@ class GoogleBackend(VLMBackend):
         for r in results:
             if isinstance(r, VLMResponse):
                 valid.append(r)
+                if on_sample_done:
+                    on_sample_done()
             else:
                 logger.warning("Google call failed: %s", r)
         return valid

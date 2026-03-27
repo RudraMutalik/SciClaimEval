@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
-from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
+from rich.progress import Progress, ProgressColumn, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
+from rich.text import Text
 
-from .config import Config
+from .cache import ResultCache
+from .config import Config, ModelConfig
 from .data.loader import DataLoader
 from .data.pair_builder import PairBuilder
 from .data.types import Claim, ClaimPair, SampleResult, TaskPrediction, VLMResponse
@@ -34,6 +36,64 @@ from .token_estimator import (
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+
+class ETATracker:
+    """Tracks cached vs API completions to produce an accurate ETA.
+
+    Cached results complete instantly and would distort a naïve time-remaining
+    estimate.  This tracker only considers wall-clock time spent on actual API
+    calls when projecting how long the remaining work will take.
+    """
+
+    def __init__(self, total: int) -> None:
+        self.total = total
+        self._api_start: float | None = None
+        self._api_count = 0
+        self._cached_count = 0
+
+    def mark_cached(self, count: int = 1) -> None:
+        self._cached_count += count
+
+    def mark_api(self) -> None:
+        if self._api_start is None:
+            self._api_start = time.monotonic()
+        self._api_count += 1
+
+    @property
+    def done(self) -> int:
+        return self._cached_count + self._api_count
+
+    @property
+    def eta_seconds(self) -> float | None:
+        remaining = self.total - self.done
+        if remaining <= 0:
+            return 0.0
+        if self._api_count == 0 or self._api_start is None:
+            return None
+        elapsed = time.monotonic() - self._api_start
+        avg_per_api = elapsed / self._api_count
+        return remaining * avg_per_api
+
+
+class ETAColumn(ProgressColumn):
+    """Rich progress column that displays a cache-aware ETA."""
+
+    def __init__(self, tracker: ETATracker) -> None:
+        super().__init__()
+        self.tracker = tracker
+
+    def render(self, task: Any) -> Text:
+        eta = self.tracker.eta_seconds
+        if eta is None:
+            return Text("ETA: --:--", style="cyan")
+        if eta <= 0:
+            return Text("ETA: 0:00", style="cyan")
+        mins, secs = divmod(int(eta), 60)
+        hours, mins = divmod(mins, 60)
+        if hours:
+            return Text(f"ETA: {hours}:{mins:02d}:{secs:02d}", style="cyan")
+        return Text(f"ETA: {mins}:{secs:02d}", style="cyan")
 
 
 class Pipeline:
@@ -62,10 +122,17 @@ class Pipeline:
             method=config.ensemble.method,
             pair_consistency=config.ensemble.pair_consistency,
         )
+        self.cache = ResultCache(
+            config.cache.dir, enabled=config.cache.enabled,
+        )
         self._rate_limiter = AsyncRateLimiter(max_per_minute=18)
         self._vllm_manager = VLLMServerManager()
         self._start_local_servers()
         self.backends: list[VLMBackend] = self._init_backends()
+        # Map backend model_name → ModelConfig for cache key construction
+        self._backend_configs: dict[str, ModelConfig] = {
+            m.name: m for m in self.config.enabled_models
+        }
 
     # ------------------------------------------------------------------
     # Local server management
@@ -108,6 +175,7 @@ class Pipeline:
             "anthropic": self.config.api_keys.anthropic,
             "google": self.config.api_keys.google,
             "openrouter": self.config.api_keys.openrouter,
+            "grok": self.config.api_keys.grok,
             "local": "",
             "ollama": "",
             "pytorch": "",
@@ -141,6 +209,11 @@ class Pipeline:
         summary: dict[str, Any] = {"task1": None, "task2": None}
         t0 = time.time()
         is_dev = self.config.data.split == "dev"
+
+        if self.cache.enabled:
+            console.print(f"[dim]Cache enabled → {self.cache.root}[/dim]")
+        else:
+            console.print("[dim]Cache disabled[/dim]")
 
         if 1 in self.config.task.subtasks:
             console.rule("[bold blue]Subtask 1: Claim Label Prediction")
@@ -217,6 +290,22 @@ class Pipeline:
         self,
     ) -> tuple[list[TaskPrediction], list[Claim], list[ClaimPair], dict[str, SampleResult]]:
         claims = self.loader.load_task1()
+
+        # Cache-aware limit: prefer uncached claims so new runs cover fresh data
+        limit = self.config.data.limit
+        if limit and limit < len(claims):
+            pairs_all = PairBuilder.build_pairs_task1(claims)
+            payloads_all = self.strategy.prepare_task1(pairs_all)
+            cached_ids = self._fully_cached_claim_ids(payloads_all)
+            uncached = [c for c in claims if c.claim_id not in cached_ids]
+            cached = [c for c in claims if c.claim_id in cached_ids]
+            claims = (uncached + cached)[:limit]
+            n_uncached = min(len(uncached), limit)
+            console.print(
+                f"  [yellow]Limit: {limit} claims "
+                f"({n_uncached} uncached, {limit - n_uncached} cached)[/yellow]"
+            )
+
         pairs = PairBuilder.build_pairs_task1(claims)
         payloads = self.strategy.prepare_task1(pairs)
         console.print(f"  Claims: {len(claims)}  |  Pairs: {len(pairs)}  |  Payloads: {len(payloads)}")
@@ -236,32 +325,55 @@ class Pipeline:
         n = self.config.inference.num_samples
         n_backends = len(self.backends)
         total_gens = len(payloads) * n * n_backends
+        eta = ETATracker(total_gens)
 
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
-            TimeElapsedColumn(), console=console,
+            TimeElapsedColumn(), ETAColumn(eta), console=console,
         ) as progress:
             task = progress.add_task("Task 1 (independent)", total=total_gens)
-            advance = lambda: progress.advance(task)
+
+            def advance_api() -> None:
+                eta.mark_api()
+                progress.advance(task)
+
+            def advance_cached() -> None:
+                eta.mark_cached()
+                progress.advance(task)
 
             batching_backends = [b for b in self.backends if b.supports_batching]
             api_backends = [b for b in self.backends if not b.supports_batching]
 
             # --- Batching backends: chunk payloads and call query_batch ---
             for backend in batching_backends:
+                # Filter out fully-cached payloads
+                uncached_payloads: list[PromptPayload] = []
+                for payload in payloads:
+                    cached = self._cache_lookup_for_backend(backend, payload)
+                    if cached is not None and len(cached) >= n:
+                        cid = payload.claim_ids[0]
+                        if cid not in all_results:
+                            all_results[cid] = SampleResult(claim_id=cid)
+                        all_results[cid].responses.extend(cached[:n])
+                        for _ in range(n):
+                            advance_cached()
+                    else:
+                        uncached_payloads.append(payload)
+
                 batch_size = self.config.inference.batch_size
-                for i in range(0, len(payloads), batch_size):
-                    chunk = payloads[i:i + batch_size]
+                for i in range(0, len(uncached_payloads), batch_size):
+                    chunk = uncached_payloads[i:i + batch_size]
                     prompts = [(p.text_prompt, p.images_b64) for p in chunk]
                     batch_responses = await backend.query_batch(
                         prompts,
                         temperature=self.config.inference.temperature,
                         max_tokens=self.config.inference.max_tokens,
                         n=n,
-                        on_sample_done=advance,
+                        on_sample_done=advance_api,
                     )
                     for payload, responses in zip(chunk, batch_responses):
+                        self._cache_store_for_backend(backend, payload, responses)
                         cid = payload.claim_ids[0]
                         if cid not in all_results:
                             all_results[cid] = SampleResult(claim_id=cid)
@@ -275,7 +387,9 @@ class Pipeline:
                     async with sem:
                         claim_id = payload.claim_ids[0]
                         responses = await self._query_backends(
-                            api_backends, payload, on_sample_done=advance,
+                            api_backends, payload,
+                            on_sample_done=advance_api,
+                            on_cached_done=advance_cached,
                         )
                         if claim_id not in all_results:
                             all_results[claim_id] = SampleResult(claim_id=claim_id)
@@ -306,31 +420,51 @@ class Pipeline:
                     independent_results[cid] = SampleResult(claim_id=cid)
                 independent_results[cid].responses.extend(responses)
 
+        eta = ETATracker(total_gens)
+
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
-            TimeElapsedColumn(), console=console,
+            TimeElapsedColumn(), ETAColumn(eta), console=console,
         ) as progress:
             task = progress.add_task("Task 1 (joint pair)", total=total_gens)
-            advance = lambda: progress.advance(task)
+
+            def advance_api() -> None:
+                eta.mark_api()
+                progress.advance(task)
+
+            def advance_cached() -> None:
+                eta.mark_cached()
+                progress.advance(task)
 
             batching_backends = [b for b in self.backends if b.supports_batching]
             api_backends = [b for b in self.backends if not b.supports_batching]
 
             # --- Batching backends ---
             for backend in batching_backends:
+                uncached_payloads: list[PromptPayload] = []
+                for payload in payloads:
+                    cached = self._cache_lookup_for_backend(backend, payload)
+                    if cached is not None and len(cached) >= n:
+                        _store(payload, cached[:n])
+                        for _ in range(n):
+                            advance_cached()
+                    else:
+                        uncached_payloads.append(payload)
+
                 batch_size = self.config.inference.batch_size
-                for i in range(0, len(payloads), batch_size):
-                    chunk = payloads[i:i + batch_size]
+                for i in range(0, len(uncached_payloads), batch_size):
+                    chunk = uncached_payloads[i:i + batch_size]
                     prompts = [(p.text_prompt, p.images_b64) for p in chunk]
                     batch_responses = await backend.query_batch(
                         prompts,
                         temperature=self.config.inference.temperature,
                         max_tokens=self.config.inference.max_tokens,
                         n=n,
-                        on_sample_done=advance,
+                        on_sample_done=advance_api,
                     )
                     for payload, responses in zip(chunk, batch_responses):
+                        self._cache_store_for_backend(backend, payload, responses)
                         _store(payload, responses)
 
             # --- API backends ---
@@ -340,7 +474,9 @@ class Pipeline:
                 async def _process(payload: PromptPayload) -> None:
                     async with sem:
                         responses = await self._query_backends(
-                            api_backends, payload, on_sample_done=advance,
+                            api_backends, payload,
+                            on_sample_done=advance_api,
+                            on_cached_done=advance_cached,
                         )
                         _store(payload, responses)
 
@@ -371,14 +507,24 @@ class Pipeline:
         # Each claim: 1 parse generation + n*backends verify generations
         total_gens = len(parse_payloads) * (1 + n * n_backends)
 
+        eta = ETATracker(total_gens)
+
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
-            TimeElapsedColumn(), console=console,
+            TimeElapsedColumn(), ETAColumn(eta), console=console,
         ) as progress:
             task = progress.add_task(
                 "Task 1 (decomposition)", total=total_gens
             )
+
+            def advance_api() -> None:
+                eta.mark_api()
+                progress.advance(task)
+
+            def advance_cached() -> None:
+                eta.mark_cached()
+                progress.advance(task)
 
             async def _process(parse_p: PromptPayload, verify_p: PromptPayload) -> None:
                 async with sem:
@@ -391,7 +537,7 @@ class Pipeline:
                         temperature=0.3,
                         max_tokens=self.config.inference.max_tokens,
                         n=1,
-                        on_sample_done=lambda: progress.advance(task),
+                        on_sample_done=advance_api,
                     )
                     parsed_evidence = (
                         parse_responses[0].raw_response if parse_responses else ""
@@ -409,7 +555,9 @@ class Pipeline:
                     )
 
                     responses = await self._query_all_backends(
-                        verify_p_filled, on_sample_done=lambda: progress.advance(task),
+                        verify_p_filled,
+                        on_sample_done=advance_api,
+                        on_cached_done=advance_cached,
                     )
                     if claim_id not in all_results:
                         all_results[claim_id] = SampleResult(claim_id=claim_id)
@@ -429,6 +577,21 @@ class Pipeline:
         self,
     ) -> tuple[list[TaskPrediction], list[Claim], dict[str, SampleResult]]:
         claims = self.loader.load_task2()
+
+        # Cache-aware limit: prefer uncached samples
+        limit = self.config.data.limit
+        if limit and limit < len(claims):
+            payloads_all = self.strategy.prepare_task2(claims)
+            cached_ids = self._fully_cached_claim_ids(payloads_all)
+            uncached = [c for c in claims if c.sample_id not in cached_ids]
+            cached_claims = [c for c in claims if c.sample_id in cached_ids]
+            claims = (uncached + cached_claims)[:limit]
+            n_uncached = min(len(uncached), limit)
+            console.print(
+                f"  [yellow]Limit: {limit} samples "
+                f"({n_uncached} uncached, {limit - n_uncached} cached)[/yellow]"
+            )
+
         payloads = self.strategy.prepare_task2(claims)
         console.print(f"  Claims: {len(claims)}  |  Payloads: {len(payloads)}")
 
@@ -437,31 +600,54 @@ class Pipeline:
         n_backends = len(self.backends)
         total_gens = len(payloads) * n * n_backends
 
+        eta = ETATracker(total_gens)
+
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
             BarColumn(), TextColumn("{task.completed}/{task.total}"),
-            TimeElapsedColumn(), console=console,
+            TimeElapsedColumn(), ETAColumn(eta), console=console,
         ) as progress:
             task = progress.add_task("Task 2", total=total_gens)
-            advance = lambda: progress.advance(task)
+
+            def advance_api() -> None:
+                eta.mark_api()
+                progress.advance(task)
+
+            def advance_cached() -> None:
+                eta.mark_cached()
+                progress.advance(task)
 
             batching_backends = [b for b in self.backends if b.supports_batching]
             api_backends = [b for b in self.backends if not b.supports_batching]
 
             # --- Batching backends ---
             for backend in batching_backends:
+                uncached_payloads: list[PromptPayload] = []
+                for payload in payloads:
+                    cached = self._cache_lookup_for_backend(backend, payload)
+                    if cached is not None and len(cached) >= n:
+                        sid = payload.claim_ids[0]
+                        if sid not in all_results:
+                            all_results[sid] = SampleResult(claim_id=sid)
+                        all_results[sid].responses.extend(cached[:n])
+                        for _ in range(n):
+                            advance_cached()
+                    else:
+                        uncached_payloads.append(payload)
+
                 batch_size = self.config.inference.batch_size
-                for i in range(0, len(payloads), batch_size):
-                    chunk = payloads[i:i + batch_size]
+                for i in range(0, len(uncached_payloads), batch_size):
+                    chunk = uncached_payloads[i:i + batch_size]
                     prompts = [(p.text_prompt, p.images_b64) for p in chunk]
                     batch_responses = await backend.query_batch(
                         prompts,
                         temperature=self.config.inference.temperature,
                         max_tokens=self.config.inference.max_tokens,
                         n=n,
-                        on_sample_done=advance,
+                        on_sample_done=advance_api,
                     )
                     for payload, responses in zip(chunk, batch_responses):
+                        self._cache_store_for_backend(backend, payload, responses)
                         sid = payload.claim_ids[0]
                         if sid not in all_results:
                             all_results[sid] = SampleResult(claim_id=sid)
@@ -475,7 +661,9 @@ class Pipeline:
                     async with sem:
                         sample_id = payload.claim_ids[0]
                         responses = await self._query_backends(
-                            api_backends, payload, on_sample_done=advance,
+                            api_backends, payload,
+                            on_sample_done=advance_api,
+                            on_cached_done=advance_cached,
                         )
                         if sample_id not in all_results:
                             all_results[sample_id] = SampleResult(claim_id=sample_id)
@@ -493,10 +681,78 @@ class Pipeline:
         self,
         payload: PromptPayload,
         on_sample_done: Callable[[], None] | None = None,
+        on_cached_done: Callable[[], None] | None = None,
     ) -> list[VLMResponse]:
         """Query all enabled backends with self-consistency sampling."""
         return await self._query_backends(
-            self.backends, payload, on_sample_done=on_sample_done,
+            self.backends, payload,
+            on_sample_done=on_sample_done,
+            on_cached_done=on_cached_done,
+        )
+
+    def _fully_cached_claim_ids(
+        self, payloads: list[PromptPayload],
+    ) -> set[str]:
+        """Return claim IDs where every enabled backend has a full cache hit.
+
+        A payload is "fully cached" when all backends have >= num_samples
+        cached responses for it.  For joint-pair payloads, all contained
+        claim IDs are returned.
+        """
+        n = self.config.inference.num_samples
+        fully_cached: set[str] = set()
+        for payload in payloads:
+            all_hit = True
+            for backend in self.backends:
+                cached = self._cache_lookup_for_backend(backend, payload)
+                if cached is None or len(cached) < n:
+                    all_hit = False
+                    break
+            if all_hit:
+                fully_cached.update(payload.claim_ids)
+        return fully_cached
+
+    def _cache_lookup_for_backend(
+        self,
+        backend: VLMBackend,
+        payload: PromptPayload,
+    ) -> list[VLMResponse] | None:
+        """Check cache for a single backend + payload combination."""
+        mcfg = self._backend_configs.get(backend.model_name)
+        if mcfg is None:
+            return None
+        # For joint payloads, use the combined claim_id as cache key
+        cache_claim_id = "|".join(payload.claim_ids)
+        return self.cache.lookup(
+            task=payload.task,
+            model_name=mcfg.name,
+            provider=mcfg.provider,
+            model_id=mcfg.model_id,
+            claim_id=cache_claim_id,
+            text_prompt=payload.text_prompt,
+            images_b64=payload.images_b64,
+        )
+
+    def _cache_store_for_backend(
+        self,
+        backend: VLMBackend,
+        payload: PromptPayload,
+        responses: list[VLMResponse],
+    ) -> None:
+        """Write responses to cache for a single backend + payload."""
+        mcfg = self._backend_configs.get(backend.model_name)
+        if mcfg is None:
+            return
+        cache_claim_id = "|".join(payload.claim_ids)
+        self.cache.store(
+            task=payload.task,
+            model_name=mcfg.name,
+            provider=mcfg.provider,
+            model_id=mcfg.model_id,
+            claim_id=cache_claim_id,
+            text_prompt=payload.text_prompt,
+            images_b64=payload.images_b64,
+            responses=responses,
         )
 
     async def _query_backends(
@@ -504,20 +760,45 @@ class Pipeline:
         backends: list[VLMBackend],
         payload: PromptPayload,
         on_sample_done: Callable[[], None] | None = None,
+        on_cached_done: Callable[[], None] | None = None,
     ) -> list[VLMResponse]:
-        """Query a specific list of backends with self-consistency sampling."""
+        """Query a specific list of backends with self-consistency sampling.
+
+        Cached results are returned immediately; only uncached backends are queried.
+        *on_sample_done* fires for each API completion; *on_cached_done* fires
+        for each result served from cache (falls back to *on_sample_done*).
+        """
         n = self.config.inference.num_samples
+        _cached_cb = on_cached_done or on_sample_done
 
         async def _query_backend(backend: VLMBackend) -> list[VLMResponse]:
+            # --- Cache check ---
+            cached = self._cache_lookup_for_backend(backend, payload)
+            if cached is not None and len(cached) >= n:
+                # Advance progress for the skipped generations
+                if _cached_cb:
+                    for _ in range(n):
+                        _cached_cb()
+                return cached[:n]
+
             try:
-                return await backend.query(
+                need = n - (len(cached) if cached else 0)
+                responses = await backend.query(
                     payload.text_prompt,
                     payload.images_b64,
                     temperature=self.config.inference.temperature,
                     max_tokens=self.config.inference.max_tokens,
-                    n=n,
+                    n=need,
                     on_sample_done=on_sample_done,
                 )
+                # Merge with any partial cache and store
+                all_responses = (cached or []) + responses
+                self._cache_store_for_backend(backend, payload, all_responses)
+                # Advance progress for cached portion
+                if cached and _cached_cb:
+                    for _ in range(len(cached)):
+                        _cached_cb()
+                return all_responses[:n]
             except Exception:
                 logger.error(
                     "Backend %s failed for payload %s",
@@ -525,7 +806,8 @@ class Pipeline:
                     payload.claim_ids,
                     exc_info=True,
                 )
-                return []
+                # Return partial cache if available
+                return (cached or [])[:n] if cached else []
 
         tasks = [_query_backend(b) for b in backends]
         results = await asyncio.gather(*tasks)
@@ -628,6 +910,9 @@ class Pipeline:
             if task_num == 1:
                 console.rule("[bold blue]Subtask 1: Claim Label Prediction (dry run)")
                 claims = self.loader.load_task1()
+                limit = self.config.data.limit
+                if limit and limit < len(claims):
+                    claims = claims[:limit]
                 pairs = PairBuilder.build_pairs_task1(claims)
                 payloads = self.strategy.prepare_task1(pairs)
                 console.print(
@@ -642,6 +927,9 @@ class Pipeline:
             else:
                 console.rule("[bold blue]Subtask 2: Claim Evidence Prediction (dry run)")
                 claims = self.loader.load_task2()
+                limit = self.config.data.limit
+                if limit and limit < len(claims):
+                    claims = claims[:limit]
                 payloads = self.strategy.prepare_task2(claims)
                 console.print(
                     f"  Claims: {len(claims)}  |  Payloads: {len(payloads)}"

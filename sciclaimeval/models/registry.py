@@ -19,12 +19,14 @@ _PROVIDER_MAP: dict[str, tuple[str, str]] = {
     "anthropic": (".anthropic_vlm", "AnthropicBackend"),
     "google": (".google_vlm", "GoogleBackend"),
     "openrouter": (".openai_vlm", "OpenAIBackend"),  # OpenAI-compatible API
+    "grok": (".openai_vlm", "OpenAIBackend"),  # xAI Grok — OpenAI-compatible API
     "local": (".local_vlm", "LocalVLMBackend"),
     "ollama": (".ollama_vlm", "OllamaBackend"),
     "pytorch": (".pytorch_vlm", "PyTorchVLMBackend"),
 }
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+GROK_BASE_URL = "https://api.x.ai/v1"
 
 
 def _import_backend(provider: str) -> type[VLMBackend]:
@@ -79,6 +81,8 @@ def get_backend(
 
     if model_cfg.provider == "openrouter":
         kwargs["base_url"] = OPENROUTER_BASE_URL
+    elif model_cfg.provider == "grok":
+        kwargs["base_url"] = GROK_BASE_URL
 
     if rate_limiter is not None:
         kwargs["rate_limiter"] = rate_limiter

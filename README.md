@@ -158,6 +158,65 @@ or route them through OpenRouter if the model is available there.
        port: 8100
    ```
 
+## Dry Run
+
+Before spending API credits, use `--dry` to preview the workload:
+
+```bash
+python run.py -c config.yaml --dry
+```
+
+This builds all prompts and payloads without making any API calls, then prints a per-model breakdown of:
+- Number of API calls
+- Estimated input tokens (text + image)
+- Worst-case output tokens (assumes every response hits `max_tokens`)
+
+Combine with other CLI flags to scope the estimate:
+```bash
+# Estimate for Task 1 only, 5 samples, limited to 10 claims
+python run.py -c config.yaml --dry --task 1 -n 5 -l 10
+```
+
+## Result Caching
+
+The pipeline caches VLM responses to disk so repeated runs skip already-completed work. This is useful when iterating on ensemble settings, adding new models, or recovering from partial failures.
+
+### How it works
+
+- Each response is cached per **(model, provider, model_id, prompt content)**.
+- The prompt hash covers the full text prompt and all image data, so the cache auto-invalidates when you change strategy, templates, evidence processing, or context settings.
+- On a cache hit with enough samples, the backend is skipped entirely. If the cache has fewer responses than `num_samples`, only the deficit is queried and the results are merged.
+- **Only currently-enabled models are loaded from cache.** Disabling a model excludes its cached responses from the ensemble, as if they never existed. Re-enabling it picks them back up.
+
+### Cache layout
+
+```
+cache/
+  task1/
+    o4-mini__openrouter__openai_o4-mini/
+      c001_a1b2c3d4e5f6.json
+      c002_f6e5d4c3b2a1.json
+    qwen3-vl-30b__local__Qwen_Qwen3-VL-30B-A3B/
+      ...
+  task2/
+    ...
+```
+
+Each JSON file stores a list of serialised `VLMResponse` objects for one claim+model combination.
+
+### Configuration
+
+```yaml
+cache:
+  enabled: true     # Set to false to disable caching entirely
+  dir: "./cache"    # Cache directory (created automatically)
+```
+
+To clear cache for a specific model, delete its directory under `cache/task{N}/`. To clear everything:
+```bash
+rm -rf ./cache
+```
+
 ## Evaluation
 
 Use the official evaluation script:

@@ -80,6 +80,7 @@ def estimate_image_tokens_google(b64: str) -> int:
 _IMAGE_ESTIMATORS = {
     "openai": estimate_image_tokens_openai,
     "openrouter": estimate_image_tokens_openai,  # conservative default
+    "grok": estimate_image_tokens_openai,  # OpenAI-compatible
     "anthropic": estimate_image_tokens_anthropic,
     "google": estimate_image_tokens_google,
     "local": estimate_image_tokens_openai,
