@@ -74,6 +74,7 @@ class ModelConfig(BaseModel):
     provider: Literal["openai", "anthropic", "google", "openrouter", "grok", "local", "ollama", "pytorch"]
     model_id: str
     enabled: bool = True
+    reasoning: bool = False  # Set True for reasoning models (disables temperature)
     local: LocalModelConfig | None = None
     ollama: OllamaConfig | None = None
     pytorch: PyTorchModelConfig | None = None

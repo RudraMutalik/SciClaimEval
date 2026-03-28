@@ -29,6 +29,7 @@ class OpenAIBackend(VLMBackend):
         max_retries: int = 5,
         retry_base_delay: float = 1.0,
         rate_limiter: AsyncRateLimiter | None = None,
+        reasoning: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(model_name, model_id)
@@ -39,6 +40,7 @@ class OpenAIBackend(VLMBackend):
         self._max_retries = max_retries
         self._retry_base_delay = retry_base_delay
         self._rate_limiter = rate_limiter
+        self._reasoning = reasoning
 
     async def _single_api_call(
         self,
@@ -51,13 +53,15 @@ class OpenAIBackend(VLMBackend):
             if self._rate_limiter:
                 await self._rate_limiter.acquire()
             try:
-                return await self._client.chat.completions.create(
-                    model=self.model_id,
-                    messages=messages,
-                    temperature=temperature,
-                    max_completion_tokens=max_tokens,
-                    n=1,
-                )
+                api_kwargs: dict[str, Any] = {
+                    "model": self.model_id,
+                    "messages": messages,
+                    "max_completion_tokens": max_tokens,
+                    "n": 1,
+                }
+                if not self._reasoning:
+                    api_kwargs["temperature"] = temperature
+                return await self._client.chat.completions.create(**api_kwargs)
             except RateLimitError as e:
                 reset_ms = self._extract_reset_ms(e)
                 if self._rate_limiter:

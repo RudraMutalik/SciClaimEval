@@ -84,6 +84,9 @@ def get_backend(
     elif model_cfg.provider == "grok":
         kwargs["base_url"] = GROK_BASE_URL
 
+    if model_cfg.reasoning:
+        kwargs["reasoning"] = True
+
     if rate_limiter is not None:
         kwargs["rate_limiter"] = rate_limiter
 
