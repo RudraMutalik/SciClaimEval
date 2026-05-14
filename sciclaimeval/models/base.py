@@ -101,6 +101,18 @@ class VLMBackend(ABC):
         """Return True if this backend efficiently supports batched inference."""
         return False
 
+    @property
+    def preferred_batch_size(self) -> int | None:
+        """Override the pipeline's `inference.batch_size` for this backend.
+
+        ``None`` (default) means the pipeline should use its configured
+        batch size.  A positive integer forces that chunk size — e.g. the
+        OpenAI batched backend returns ``sys.maxsize`` so the pipeline hands
+        it every uncached payload in one ``query_batch`` call, allowing
+        maximum packing under the Batch API's 200 MB / 50K-request caps.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Utility helpers available to all backends
     # ------------------------------------------------------------------

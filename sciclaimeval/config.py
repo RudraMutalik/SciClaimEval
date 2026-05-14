@@ -71,7 +71,7 @@ class ModelConfig(BaseModel):
     model_config = {"protected_namespaces": ()}
 
     name: str
-    provider: Literal["openai", "anthropic", "google", "openrouter", "grok", "local", "ollama", "pytorch"]
+    provider: Literal["openai", "openai-batched", "anthropic", "google", "openrouter", "grok", "local", "ollama", "pytorch"]
     model_id: str
     enabled: bool = True
     reasoning: bool = False  # Set True for reasoning models (disables temperature)

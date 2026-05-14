@@ -8,14 +8,17 @@ not installed.
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 from typing import Any
 
+from ..cache import _model_dir_name
 from ..config import ModelConfig
 from .base import VLMBackend
 
 # Maps provider name → (module path relative to this package, class name)
 _PROVIDER_MAP: dict[str, tuple[str, str]] = {
     "openai": (".openai_vlm", "OpenAIBackend"),
+    "openai-batched": (".openai_batched_vlm", "OpenAIBatchedBackend"),
     "anthropic": (".anthropic_vlm", "AnthropicBackend"),
     "google": (".google_vlm", "GoogleBackend"),
     "openrouter": (".openai_vlm", "OpenAIBackend"),  # OpenAI-compatible API
@@ -49,6 +52,7 @@ def get_backend(
     max_retries: int = 5,
     retry_base_delay: float = 1.0,
     rate_limiter: Any = None,
+    cache_dir: Path | str | None = None,
 ) -> VLMBackend:
     """Instantiate the appropriate backend for a model config entry."""
     cls = _import_backend(model_cfg.provider)
@@ -83,6 +87,17 @@ def get_backend(
         kwargs["base_url"] = OPENROUTER_BASE_URL
     elif model_cfg.provider == "grok":
         kwargs["base_url"] = GROK_BASE_URL
+    elif model_cfg.provider == "openai-batched":
+        if cache_dir is None:
+            raise ValueError(
+                "openai-batched backend requires a cache_dir for batch state "
+                "persistence; the pipeline should pass config.cache.dir."
+            )
+        kwargs["state_dir"] = (
+            Path(cache_dir)
+            / "openai_batches"
+            / _model_dir_name(model_cfg.name, model_cfg.provider, model_cfg.model_id)
+        )
 
     if model_cfg.reasoning:
         kwargs["reasoning"] = True

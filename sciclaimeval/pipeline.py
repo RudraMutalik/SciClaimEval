@@ -174,6 +174,7 @@ class Pipeline:
         backends: list[VLMBackend] = []
         api_key_map = {
             "openai": self.config.api_keys.openai,
+            "openai-batched": self.config.api_keys.openai,
             "anthropic": self.config.api_keys.anthropic,
             "google": self.config.api_keys.google,
             "openrouter": self.config.api_keys.openrouter,
@@ -190,6 +191,7 @@ class Pipeline:
                     max_retries=self.config.inference.max_retries,
                     retry_base_delay=self.config.inference.retry_base_delay,
                     rate_limiter=self._rate_limiter,
+                    cache_dir=self.config.cache.dir,
                 )
                 backends.append(backend)
                 logger.info("Initialised backend: %s (%s)", mcfg.name, mcfg.provider)
@@ -363,7 +365,7 @@ class Pipeline:
                     else:
                         uncached_payloads.append(payload)
 
-                batch_size = self.config.inference.batch_size
+                batch_size = backend.preferred_batch_size or self.config.inference.batch_size
                 for i in range(0, len(uncached_payloads), batch_size):
                     chunk = uncached_payloads[i:i + batch_size]
                     prompts = [(p.text_prompt, p.images_b64) for p in chunk]
@@ -454,7 +456,7 @@ class Pipeline:
                     else:
                         uncached_payloads.append(payload)
 
-                batch_size = self.config.inference.batch_size
+                batch_size = backend.preferred_batch_size or self.config.inference.batch_size
                 for i in range(0, len(uncached_payloads), batch_size):
                     chunk = uncached_payloads[i:i + batch_size]
                     prompts = [(p.text_prompt, p.images_b64) for p in chunk]
@@ -643,7 +645,7 @@ class Pipeline:
                     else:
                         uncached_payloads.append(payload)
 
-                batch_size = self.config.inference.batch_size
+                batch_size = backend.preferred_batch_size or self.config.inference.batch_size
                 for i in range(0, len(uncached_payloads), batch_size):
                     chunk = uncached_payloads[i:i + batch_size]
                     prompts = [(p.text_prompt, p.images_b64) for p in chunk]
@@ -743,7 +745,7 @@ class Pipeline:
                     else:
                         uncached_payloads.append(payload)
 
-                batch_size = self.config.inference.batch_size
+                batch_size = backend.preferred_batch_size or self.config.inference.batch_size
                 for i in range(0, len(uncached_payloads), batch_size):
                     chunk = uncached_payloads[i:i + batch_size]
                     prompts = [(p.text_prompt, p.images_b64) for p in chunk]

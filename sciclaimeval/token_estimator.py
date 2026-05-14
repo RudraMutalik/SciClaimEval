@@ -79,6 +79,7 @@ def estimate_image_tokens_google(b64: str) -> int:
 # Registry of image token estimators by provider
 _IMAGE_ESTIMATORS = {
     "openai": estimate_image_tokens_openai,
+    "openai-batched": estimate_image_tokens_openai,
     "openrouter": estimate_image_tokens_openai,  # conservative default
     "grok": estimate_image_tokens_openai,  # OpenAI-compatible
     "anthropic": estimate_image_tokens_anthropic,
