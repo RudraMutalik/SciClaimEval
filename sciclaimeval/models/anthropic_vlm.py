@@ -45,6 +45,7 @@ class AnthropicBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Any | None = None,
+        request_logprobs: bool = False,  # no-op: Anthropic does not expose token logprobs
     ) -> list[VLMResponse]:
         # Anthropic doesn't support n>1 natively; we issue parallel calls
         content: list[dict[str, Any]] = []

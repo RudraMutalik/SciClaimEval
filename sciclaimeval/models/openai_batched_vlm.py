@@ -23,7 +23,7 @@ from .batch_state import (
     TERMINAL_STATUSES,
     payload_hash,
 )
-from .parsing import parse_vlm_response
+from .parsing import extract_verdict_logprobs, parse_vlm_response
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,8 @@ class OpenAIBatchedBackend(VLMBackend):
     payload_hash mapping under ``state_dir`` so a crashed run can re-attach
     without re-submitting.
     """
+
+    supports_logprobs = True
 
     def __init__(
         self,
@@ -91,6 +93,7 @@ class OpenAIBatchedBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Callable[[], None] | None = None,
+        request_logprobs: bool = False,
     ) -> list[VLMResponse]:
         if not self._warned_single_query:
             logger.warning(
@@ -103,6 +106,7 @@ class OpenAIBatchedBackend(VLMBackend):
             [(text_prompt, images)],
             temperature=temperature, max_tokens=max_tokens, n=n,
             on_sample_done=on_sample_done,
+            request_logprobs=request_logprobs,
         )
         return out[0] if out else []
 
@@ -114,15 +118,20 @@ class OpenAIBatchedBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Callable[[], None] | None = None,
+        request_logprobs: bool = False,
     ) -> list[list[VLMResponse]]:
         if not prompts:
             return []
+
+        # Reasoning models reject logprobs; disable silently for them.
+        effective_request_logprobs = request_logprobs and not self._reasoning
 
         hashes = [
             payload_hash(
                 text, imgs,
                 n=n, temperature=temperature, max_tokens=max_tokens,
                 reasoning=self._reasoning,
+                request_logprobs=effective_request_logprobs,
             )
             for text, imgs in prompts
         ]
@@ -157,6 +166,7 @@ class OpenAIBatchedBackend(VLMBackend):
             )
             chunks = self._pack_chunks(
                 uncovered, n=n, temperature=temperature, max_tokens=max_tokens,
+                request_logprobs=effective_request_logprobs,
             )
             for chunk in chunks:
                 state = await self._submit_chunk(
@@ -227,6 +237,7 @@ class OpenAIBatchedBackend(VLMBackend):
         temperature: float,
         max_tokens: int,
         n: int,
+        request_logprobs: bool = False,
     ) -> dict[str, Any]:
         content: list[dict[str, Any]] = [
             {
@@ -247,6 +258,9 @@ class OpenAIBatchedBackend(VLMBackend):
         }
         if not self._reasoning:
             body["temperature"] = temperature
+        if request_logprobs and not self._reasoning:
+            body["logprobs"] = True
+            body["top_logprobs"] = 5
         return body
 
     def _pack_chunks(
@@ -256,6 +270,7 @@ class OpenAIBatchedBackend(VLMBackend):
         n: int,
         temperature: float,
         max_tokens: int,
+        request_logprobs: bool = False,
     ) -> list[list[tuple[str, dict[str, Any]]]]:
         """Greedily pack prompts into chunks under file-size & request-count caps."""
         chunks: list[list[tuple[str, dict[str, Any]]]] = []
@@ -266,6 +281,7 @@ class OpenAIBatchedBackend(VLMBackend):
             body = self._build_request_body(
                 text, imgs,
                 temperature=temperature, max_tokens=max_tokens, n=n,
+                request_logprobs=request_logprobs,
             )
             line_bytes = len(json.dumps({
                 "custom_id": "p_00000",
@@ -499,12 +515,17 @@ class OpenAIBatchedBackend(VLMBackend):
                 msg = (choice or {}).get("message") or {}
                 raw = msg.get("content") or ""
                 label, confidence, reasoning = parse_vlm_response(raw)
+                # Logprobs are present iff request_logprobs was set at submission.
+                lp_obj = (choice or {}).get("logprobs") or {}
+                lp_content = lp_obj.get("content") if isinstance(lp_obj, dict) else None
+                token_logprobs = extract_verdict_logprobs(lp_content)
                 vlm_list.append({
                     "model_name": self.model_name,
                     "predicted_label": label,
                     "confidence": confidence,
                     "reasoning": reasoning,
                     "raw_response": raw,
+                    "token_logprobs": token_logprobs,
                 })
             responses[cid] = vlm_list
 

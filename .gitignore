@@ -24,6 +24,8 @@ sciclaimeval-test-data/
 .idea/
 .vscode/
 *.swp
+.claude/
+.check_venv/
 
 # logs
 *.log

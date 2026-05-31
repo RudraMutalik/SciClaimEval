@@ -17,6 +17,11 @@ from ..data.types import VLMResponse
 class VLMBackend(ABC):
     """Interface that every model backend must implement."""
 
+    # Backends that can return per-token logprobs at the answer position
+    # (currently the OpenAI Chat Completions family + vLLM via its
+    # OpenAI-compatible endpoint) override this to True.
+    supports_logprobs: bool = False
+
     def __init__(self, model_name: str, model_id: str, **kwargs: Any) -> None:
         self.model_name = model_name
         self.model_id = model_id
@@ -31,6 +36,7 @@ class VLMBackend(ABC):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Callable[[], None] | None = None,
+        request_logprobs: bool = False,
     ) -> list[VLMResponse]:
         """Send a multimodal prompt and return *n* responses.
 
@@ -49,6 +55,11 @@ class VLMBackend(ABC):
         on_sample_done : callable, optional
             Called after each individual sample completes, useful for
             progress reporting.
+        request_logprobs : bool
+            If True and ``supports_logprobs`` is set, the backend should
+            request token logprobs and populate ``VLMResponse.token_logprobs``
+            on each response. Backends without logprob support accept this
+            kwarg as a no-op.
 
         Returns
         -------
@@ -65,6 +76,7 @@ class VLMBackend(ABC):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Callable[[], None] | None = None,
+        request_logprobs: bool = False,
     ) -> list[list[VLMResponse]]:
         """Batched inference over multiple prompts.
 
@@ -72,7 +84,7 @@ class VLMBackend(ABC):
         ----------
         prompts : list[tuple[str, list[str]]]
             Each element is ``(text_prompt, images_b64)``.
-        temperature, max_tokens, n, on_sample_done :
+        temperature, max_tokens, n, on_sample_done, request_logprobs :
             Same semantics as :meth:`query`.
 
         Returns
@@ -92,6 +104,7 @@ class VLMBackend(ABC):
                 max_tokens=max_tokens,
                 n=n,
                 on_sample_done=on_sample_done,
+                request_logprobs=request_logprobs,
             )
             results.append(resp)
         return results

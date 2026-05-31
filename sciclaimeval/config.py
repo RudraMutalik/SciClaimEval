@@ -102,6 +102,17 @@ class PromptingConfig(BaseModel):
     task2_strategy: Literal["direct", "dual_verify"] = "dual_verify"
     chain_of_thought: bool = True
     few_shot_k: int = 3
+    # --- Task 2 dual_verify v2 knobs ---
+    # When True (default), request token logprobs from backends that support
+    # them and run the dual_verify pass at temperature=0, n=1 on those backends.
+    task2_use_logprobs: bool = True
+    # Log-odds threshold for the joint-logit decision. Samples with
+    # |logit_diff| below this are tagged ambiguous.
+    task2_tie_threshold: float = 1.0
+    # When True (default), ambiguous samples are routed through the comparative
+    # `direct` Task 2 prompt and the resulting prediction overrides the
+    # joint-logit one.
+    task2_escalate_on_tie: bool = True
 
 
 class EnsembleConfig(BaseModel):

@@ -35,11 +35,13 @@ def payload_hash(
     temperature: float,
     max_tokens: int,
     reasoning: bool,
+    request_logprobs: bool = False,
 ) -> str:
     """SHA-256 over prompt content + sampling settings (16-char prefix).
 
     Sampling settings are included so a state file produced under different
-    parameters never reattaches incorrectly.
+    parameters never reattaches incorrectly.  ``request_logprobs`` is part of
+    the key so a logprob-enabled batch never reattaches to a non-logprob one.
     """
     h = hashlib.sha256()
     h.update(text_prompt.encode("utf-8"))
@@ -47,7 +49,10 @@ def payload_hash(
         h.update(b"\x1e")  # record separator between fields
         h.update(img.encode("ascii"))
     h.update(b"\x1e")
-    h.update(f"n={n};T={temperature};max={max_tokens};r={int(reasoning)}".encode("utf-8"))
+    h.update(
+        f"n={n};T={temperature};max={max_tokens};r={int(reasoning)};"
+        f"lp={int(request_logprobs)}".encode("utf-8")
+    )
     return h.hexdigest()[:16]
 
 

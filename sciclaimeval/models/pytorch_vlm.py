@@ -187,6 +187,7 @@ class PyTorchVLMBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Callable[[], None] | None = None,
+        request_logprobs: bool = False,  # no-op: PyTorch backend logprob extraction is deferred
     ) -> list[VLMResponse]:
         """Run inference *n* times and return parsed responses."""
         pil_images = [self._b64_to_pil(b) for b in images]
@@ -350,6 +351,7 @@ class PyTorchVLMBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Callable[[], None] | None = None,
+        request_logprobs: bool = False,  # no-op: PyTorch backend logprob extraction is deferred
     ) -> list[list[VLMResponse]]:
         """Batched generation — one ``model.generate()`` call per batch."""
         batch_pil = [

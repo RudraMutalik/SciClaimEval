@@ -2,7 +2,88 @@
 
 from __future__ import annotations
 
+import math
 import re
+from typing import Any
+
+
+def _lp_get(obj: Any, key: str, default: Any = None) -> Any:
+    """Read a field from either an SDK pydantic-ish object or a raw dict.
+
+    The OpenAI SDK returns objects; the Batch API returns raw JSON dicts.
+    """
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def extract_verdict_logprobs(
+    logprobs_content: list[Any] | None,
+) -> dict[str, float] | None:
+    """Locate the answer-position token in a Chat Completions ``logprobs.content``
+    list and return per-label logprobs renormalized over Supported/Refuted.
+
+    Returns ``{"lp_supported", "lp_refuted", "p_supported"}`` or ``None`` if
+    the answer position cannot be located (no ``sup``/``ref`` token found,
+    or neither label appears in any ``top_logprobs`` entry).
+
+    The Task-1 verifier prompt ends with ``Answer: Supported`` or
+    ``Answer: Refuted``; scanning backwards finds the verdict token even when
+    Markdown bolding or chain-of-thought reasoning precedes it.  Token-split
+    vocabularies (``["Sup", "ported"]``) are handled because we match by
+    prefix on the stripped, lowercased token.
+    """
+    if not logprobs_content:
+        return None
+
+    def _norm(tok: str | None) -> str:
+        if not tok:
+            return ""
+        return tok.strip(" \t\n\r*_`#:.").lower()
+
+    # Scan from the end backwards to find the answer-position token.
+    answer_top = None
+    for entry in reversed(logprobs_content):
+        tok = _norm(_lp_get(entry, "token"))
+        if tok.startswith("sup") or tok.startswith("ref"):
+            answer_top = _lp_get(entry, "top_logprobs") or []
+            break
+
+    if answer_top is None:
+        return None
+
+    lp_sup: float | None = None
+    lp_ref: float | None = None
+    for cand in answer_top:
+        ctok = _norm(_lp_get(cand, "token"))
+        lp = _lp_get(cand, "logprob")
+        if lp is None:
+            continue
+        if ctok.startswith("sup") and (lp_sup is None or lp > lp_sup):
+            lp_sup = float(lp)
+        elif ctok.startswith("ref") and (lp_ref is None or lp > lp_ref):
+            lp_ref = float(lp)
+
+    if lp_sup is None and lp_ref is None:
+        return None
+
+    FLOOR = math.log(1e-6)
+    if lp_sup is None:
+        lp_sup = FLOOR
+    if lp_ref is None:
+        lp_ref = FLOOR
+
+    # Renormalize over {Supported, Refuted} via numerically-stable softmax.
+    m = max(lp_sup, lp_ref)
+    e_s = math.exp(lp_sup - m)
+    e_r = math.exp(lp_ref - m)
+    p_sup = e_s / (e_s + e_r)
+
+    return {
+        "lp_supported": lp_sup,
+        "lp_refuted": lp_ref,
+        "p_supported": p_sup,
+    }
 
 
 def parse_vlm_response(raw: str) -> tuple[str, float | None, str]:

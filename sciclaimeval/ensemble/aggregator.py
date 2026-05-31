@@ -3,13 +3,31 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Literal
 
 from ..data.types import ClaimPair, SampleResult, TaskPrediction, VLMResponse
 
 logger = logging.getLogger(__name__)
+
+
+_LOGIT_CLAMP = 1e-6
+
+
+def _logit(p: float) -> float:
+    """Log-odds of *p*, clamped to avoid ±inf."""
+    p = min(max(p, _LOGIT_CLAMP), 1.0 - _LOGIT_CLAMP)
+    return math.log(p / (1.0 - p))
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
 
 
 class EnsembleAggregator:
@@ -189,29 +207,45 @@ class EnsembleAggregator:
         self,
         evi1_results: dict[str, SampleResult],
         evi2_results: dict[str, SampleResult],
-    ) -> list[TaskPrediction]:
-        """Aggregate Task 2 from two sets of Task-1-style Supported/Refuted responses.
+        *,
+        tie_threshold: float = 1.0,
+    ) -> tuple[list[TaskPrediction], list[str]]:
+        """Aggregate Task 2 dual_verify with joint log-odds.
 
-        For each sample, the evidence with a higher weighted "Supported" score
-        is predicted as the original.
+        For each sample and each backend, compute ``p_supported`` from token
+        logprobs when available (mean of per-response ``p_supported``) and from
+        Laplace-smoothed vote share otherwise.  The per-backend logit
+        difference ``logit(p1) - logit(p2)`` is averaged across backends.
+        ``|logit_diff| < tie_threshold`` flags the sample ambiguous; the
+        caller can route those to the comparative ``direct`` Task 2 prompt.
+
+        Returns ``(predictions, ambiguous_sample_ids)``.
         """
         predictions: list[TaskPrediction] = []
+        ambiguous: list[str] = []
         all_sample_ids = set(evi1_results) | set(evi2_results)
 
         for sample_id in sorted(all_sample_ids):
-            score_1 = self._supported_score(
-                evi1_results.get(sample_id, SampleResult(claim_id=sample_id)).responses
-            )
-            score_2 = self._supported_score(
-                evi2_results.get(sample_id, SampleResult(claim_id=sample_id)).responses
-            )
+            r1 = evi1_results.get(sample_id, SampleResult(claim_id=sample_id)).responses
+            r2 = evi2_results.get(sample_id, SampleResult(claim_id=sample_id)).responses
+            p1_by_backend = self._p_supported_per_backend(r1)
+            p2_by_backend = self._p_supported_per_backend(r2)
 
-            if score_1 >= score_2:
-                pred_label = "evidence_id_1"
-                confidence = score_1
+            shared = p1_by_backend.keys() & p2_by_backend.keys()
+            if shared:
+                diffs = [
+                    _logit(p1_by_backend[b]) - _logit(p2_by_backend[b])
+                    for b in shared
+                ]
+                logit_diff = sum(diffs) / len(diffs)
             else:
-                pred_label = "evidence_id_2"
-                confidence = score_2
+                logit_diff = 0.0
+
+            if abs(logit_diff) < tie_threshold:
+                ambiguous.append(sample_id)
+
+            pred_label = "evidence_id_1" if logit_diff >= 0 else "evidence_id_2"
+            confidence = _sigmoid(abs(logit_diff))
 
             predictions.append(TaskPrediction(
                 id_field="sample_id",
@@ -219,10 +253,52 @@ class EnsembleAggregator:
                 pred_label=pred_label,
                 score=confidence,
             ))
-        return predictions
+        return predictions, ambiguous
+
+    def _p_supported_per_backend(
+        self, responses: list[VLMResponse],
+    ) -> dict[str, float]:
+        """Per-model ``p_supported`` from a list of VLMResponses.
+
+        For each model, if any response carries ``token_logprobs.p_supported``,
+        average them.  Otherwise fall back to the Laplace-smoothed vote share
+        ``(n_supported + 0.5) / (n_total + 1)`` over parsed labels.
+        """
+        if not responses:
+            return {}
+        by_model: dict[str, list[VLMResponse]] = defaultdict(list)
+        for resp in responses:
+            by_model[resp.model_name].append(resp)
+
+        out: dict[str, float] = {}
+        for model_name, rs in by_model.items():
+            lp_probs: list[float] = []
+            for r in rs:
+                if r.token_logprobs and "p_supported" in r.token_logprobs:
+                    lp_probs.append(float(r.token_logprobs["p_supported"]))
+            if lp_probs:
+                out[model_name] = sum(lp_probs) / len(lp_probs)
+                continue
+            # Laplace-smoothed vote share fallback.
+            n_sup = 0
+            n_total = 0
+            for r in rs:
+                label = self._normalise_label(
+                    r.predicted_label, {"Supported", "Refuted"},
+                )
+                n_total += 1
+                if label == "Supported":
+                    n_sup += 1
+            out[model_name] = (n_sup + 0.5) / (n_total + 1) if n_total else 0.5
+        return out
 
     def _supported_score(self, responses: list[VLMResponse]) -> float:
-        """Compute the weighted 'Supported' proportion from Task-1 responses."""
+        """Compute the weighted 'Supported' proportion from Task-1 responses.
+
+        Retained for backwards compatibility; the dual_verify path now uses
+        ``_p_supported_per_backend`` which is aware of token logprobs and
+        groups responses by model.
+        """
         if not responses:
             return 0.0
         supported_weight = 0.0

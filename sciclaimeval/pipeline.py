@@ -686,9 +686,21 @@ class Pipeline:
     async def _run_task2_dual_verify(
         self, claims: list[Claim],
     ) -> tuple[list[TaskPrediction], list[Claim], dict[str, SampleResult]]:
-        """Run Task 2 by evaluating each evidence independently as a Task 1
-        claim-verification problem, then picking the evidence with the
-        stronger 'Supported' signal."""
+        """Task 2 via dual_verify v2.
+
+        Each evidence image is independently verified against the claim using
+        the Task-1 template.  When ``task2_use_logprobs`` is set and a backend
+        exposes token logprobs (OpenAI-family, vLLM), that backend runs at
+        ``temperature=0, n=1`` and returns a continuous ``p_supported`` per
+        response; otherwise it falls back to Laplace-smoothed vote share over
+        ``inference.num_samples`` parsed labels.  The joint log-odds across
+        backends decides evi_1 vs evi_2.  Samples whose ``|logit_diff|`` falls
+        below ``task2_tie_threshold`` are routed to the comparative ``direct``
+        Task 2 prompt when ``task2_escalate_on_tie`` is set.
+        """
+        cfg = self.config
+        prompting_cfg = cfg.prompting
+
         payloads = self.strategy.prepare_task2(
             claims, task2_strategy="dual_verify",
         )
@@ -700,16 +712,45 @@ class Pipeline:
             f"+ {len([p for p in payloads if p.sub_id == 'evi2'])} evi2)"
         )
 
+        # Per-backend (temperature, n, want_lp) overrides.  Logprob-capable
+        # backends collapse to T=0/n=1 since one logprob-rich response carries
+        # more signal than n binary votes at T=0.7.
+        backend_plans: list[dict[str, Any]] = []
+        any_lp = False
+        for b in self.backends:
+            use_lp = (
+                prompting_cfg.task2_use_logprobs
+                and getattr(b, "supports_logprobs", False)
+            )
+            backend_plans.append({
+                "backend": b,
+                "use_lp": use_lp,
+                "temperature": 0.0 if use_lp else cfg.inference.temperature,
+                "n": 1 if use_lp else cfg.inference.num_samples,
+            })
+            any_lp = any_lp or use_lp
+
+        if any_lp:
+            lp_names = [p["backend"].model_name for p in backend_plans if p["use_lp"]]
+            console.print(
+                f"  [dim]Logprob path enabled for: {', '.join(lp_names)} (T=0, n=1)[/dim]"
+            )
+
         evi1_results: dict[str, SampleResult] = {}
         evi2_results: dict[str, SampleResult] = {}
-        n = self.config.inference.num_samples
-        n_backends = len(self.backends)
-        total_gens = len(payloads) * n * n_backends
-
-        eta = ETATracker(total_gens)
 
         def _target_dict(payload: PromptPayload) -> dict[str, SampleResult]:
             return evi1_results if payload.sub_id == "evi1" else evi2_results
+
+        def _store(payload: PromptPayload, responses: list[VLMResponse]) -> None:
+            target = _target_dict(payload)
+            sid = payload.claim_ids[0]
+            if sid not in target:
+                target[sid] = SampleResult(claim_id=sid)
+            target[sid].responses.extend(responses)
+
+        total_gens = sum(len(payloads) * plan["n"] for plan in backend_plans)
+        eta = ETATracker(total_gens)
 
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
@@ -726,70 +767,166 @@ class Pipeline:
                 eta.mark_cached()
                 progress.advance(task)
 
-            batching_backends = [b for b in self.backends if b.supports_batching]
-            api_backends = [b for b in self.backends if not b.supports_batching]
+            for plan in backend_plans:
+                backend = plan["backend"]
+                use_lp = plan["use_lp"]
+                temp = plan["temperature"]
+                n_b = plan["n"]
 
-            # --- Batching backends ---
-            for backend in batching_backends:
-                uncached_payloads: list[PromptPayload] = []
-                for payload in payloads:
-                    cached = self._cache_lookup_for_backend(backend, payload)
-                    if cached is not None and len(cached) >= n:
-                        target = _target_dict(payload)
-                        sid = payload.claim_ids[0]
-                        if sid not in target:
-                            target[sid] = SampleResult(claim_id=sid)
-                        target[sid].responses.extend(cached[:n])
-                        for _ in range(n):
-                            advance_cached()
-                    else:
-                        uncached_payloads.append(payload)
-
-                batch_size = backend.preferred_batch_size or self.config.inference.batch_size
-                for i in range(0, len(uncached_payloads), batch_size):
-                    chunk = uncached_payloads[i:i + batch_size]
-                    prompts = [(p.text_prompt, p.images_b64) for p in chunk]
-                    batch_responses = await backend.query_batch(
-                        prompts,
-                        temperature=self.config.inference.temperature,
-                        max_tokens=self.config.inference.max_tokens,
-                        n=n,
-                        on_sample_done=advance_api,
-                    )
-                    for payload, responses in zip(chunk, batch_responses):
-                        self._cache_store_for_backend(backend, payload, responses)
-                        target = _target_dict(payload)
-                        sid = payload.claim_ids[0]
-                        if sid not in target:
-                            target[sid] = SampleResult(claim_id=sid)
-                        target[sid].responses.extend(responses)
-
-            # --- API backends ---
-            if api_backends:
-                sem = asyncio.Semaphore(self.config.inference.max_concurrency)
-
-                async def _process(payload: PromptPayload) -> None:
-                    async with sem:
-                        sample_id = payload.claim_ids[0]
-                        responses = await self._query_backends(
-                            api_backends, payload,
-                            on_sample_done=advance_api,
-                            on_cached_done=advance_cached,
+                if backend.supports_batching:
+                    uncached_payloads: list[PromptPayload] = []
+                    for payload in payloads:
+                        cached = self._cache_lookup_for_backend(
+                            backend, payload, with_logprobs=use_lp,
                         )
-                        target = _target_dict(payload)
-                        if sample_id not in target:
-                            target[sample_id] = SampleResult(claim_id=sample_id)
-                        target[sample_id].responses.extend(responses)
+                        if cached is not None and len(cached) >= n_b:
+                            _store(payload, cached[:n_b])
+                            for _ in range(n_b):
+                                advance_cached()
+                        else:
+                            uncached_payloads.append(payload)
 
-                await asyncio.gather(*[_process(p) for p in payloads])
+                    batch_size = backend.preferred_batch_size or cfg.inference.batch_size
+                    for i in range(0, len(uncached_payloads), batch_size):
+                        chunk = uncached_payloads[i:i + batch_size]
+                        prompts = [(p.text_prompt, p.images_b64) for p in chunk]
+                        batch_responses = await backend.query_batch(
+                            prompts,
+                            temperature=temp,
+                            max_tokens=cfg.inference.max_tokens,
+                            n=n_b,
+                            on_sample_done=advance_api,
+                            request_logprobs=use_lp,
+                        )
+                        for payload, responses in zip(chunk, batch_responses):
+                            self._cache_store_for_backend(
+                                backend, payload, responses, with_logprobs=use_lp,
+                            )
+                            _store(payload, responses)
+                else:
+                    sem = asyncio.Semaphore(cfg.inference.max_concurrency)
 
-        preds = self.aggregator.aggregate_task2_from_dual_verify(
+                    async def _process_one(
+                        payload: PromptPayload,
+                        b: VLMBackend = backend,
+                        ulp: bool = use_lp,
+                        t: float = temp,
+                        n_target: int = n_b,
+                    ) -> None:
+                        async with sem:
+                            cached = self._cache_lookup_for_backend(
+                                b, payload, with_logprobs=ulp,
+                            )
+                            if cached is not None and len(cached) >= n_target:
+                                for _ in range(n_target):
+                                    advance_cached()
+                                _store(payload, cached[:n_target])
+                                return
+                            need = n_target - (len(cached) if cached else 0)
+                            try:
+                                responses = await b.query(
+                                    payload.text_prompt,
+                                    payload.images_b64,
+                                    temperature=t,
+                                    max_tokens=cfg.inference.max_tokens,
+                                    n=need,
+                                    on_sample_done=advance_api,
+                                    request_logprobs=ulp,
+                                )
+                            except Exception:
+                                logger.error(
+                                    "Backend %s failed on dual_verify payload %s",
+                                    b.model_name, payload.claim_ids, exc_info=True,
+                                )
+                                if cached:
+                                    _store(payload, cached[:n_target])
+                                return
+                            all_responses = (cached or []) + responses
+                            self._cache_store_for_backend(
+                                b, payload, all_responses, with_logprobs=ulp,
+                            )
+                            if cached:
+                                for _ in range(len(cached)):
+                                    advance_cached()
+                            _store(payload, all_responses[:n_target])
+
+                    await asyncio.gather(*[_process_one(p) for p in payloads])
+
+        # ----- Joint-logit aggregation -----
+        preds, ambiguous_ids = self.aggregator.aggregate_task2_from_dual_verify(
             evi1_results, evi2_results,
+            tie_threshold=prompting_cfg.task2_tie_threshold,
+        )
+        console.print(
+            f"  [dim]Joint-logit decided {len(preds) - len(ambiguous_ids)}/{len(preds)} "
+            f"samples; {len(ambiguous_ids)} ambiguous (|logit_diff| < "
+            f"{prompting_cfg.task2_tie_threshold}).[/dim]"
         )
 
-        # Merge results for detailed logging (prefix labels with evi slot)
+        # ----- Escalation: direct comparative prompt for ambiguous samples -----
+        direct_results: dict[str, SampleResult] = {}
+        if prompting_cfg.task2_escalate_on_tie and ambiguous_ids:
+            amb_set = set(ambiguous_ids)
+            ambiguous_claims = [
+                c for c in claims if (c.sample_id or c.claim_id) in amb_set
+            ]
+            if ambiguous_claims:
+                console.print(
+                    f"  [yellow]Escalating {len(ambiguous_claims)} ambiguous sample(s) "
+                    f"→ direct comparative prompt[/yellow]"
+                )
+                direct_payloads = self.strategy.prepare_task2(
+                    ambiguous_claims, task2_strategy="direct",
+                )
+                n_d = cfg.inference.num_samples
+                total_d = len(direct_payloads) * n_d * len(self.backends)
+                eta2 = ETATracker(total_d)
+
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    TextColumn("{task.completed}/{task.total}"),
+                    TimeElapsedColumn(),
+                    ETAColumn(eta2),
+                    console=console,
+                ) as progress2:
+                    task2_id = progress2.add_task(
+                        "Task 2 (escalation)", total=total_d,
+                    )
+
+                    def adv_api2() -> None:
+                        eta2.mark_api()
+                        progress2.advance(task2_id)
+
+                    def adv_cached2() -> None:
+                        eta2.mark_cached()
+                        progress2.advance(task2_id)
+
+                    sem2 = asyncio.Semaphore(cfg.inference.max_concurrency)
+
+                    async def _escalate(payload: PromptPayload) -> None:
+                        async with sem2:
+                            sid = payload.claim_ids[0]
+                            responses = await self._query_backends(
+                                self.backends, payload,
+                                on_sample_done=adv_api2,
+                                on_cached_done=adv_cached2,
+                            )
+                            if sid not in direct_results:
+                                direct_results[sid] = SampleResult(claim_id=sid)
+                            direct_results[sid].responses.extend(responses)
+
+                    await asyncio.gather(*[_escalate(p) for p in direct_payloads])
+
+                direct_preds = self.aggregator.aggregate_task2(direct_results)
+                override = {p.id_value: p for p in direct_preds}
+                preds = [override.get(p.id_value, p) for p in preds]
+
+        # ----- Merge results for the detailed log -----
         merged_results: dict[str, SampleResult] = {}
-        for sid in set(evi1_results) | set(evi2_results):
+        all_ids = set(evi1_results) | set(evi2_results) | set(direct_results)
+        for sid in all_ids:
             merged_results[sid] = SampleResult(claim_id=sid)
             for tag, src in [("evi1", evi1_results), ("evi2", evi2_results)]:
                 if sid in src:
@@ -800,7 +937,18 @@ class Pipeline:
                             confidence=r.confidence,
                             reasoning=r.reasoning,
                             raw_response=r.raw_response,
+                            token_logprobs=r.token_logprobs,
                         ))
+            if sid in direct_results:
+                for r in direct_results[sid].responses:
+                    merged_results[sid].responses.append(VLMResponse(
+                        model_name=r.model_name,
+                        predicted_label=f"direct:{r.predicted_label}",
+                        confidence=r.confidence,
+                        reasoning=r.reasoning,
+                        raw_response=r.raw_response,
+                        token_logprobs=r.token_logprobs,
+                    ))
 
         return preds, claims, merged_results
 
@@ -847,6 +995,8 @@ class Pipeline:
         self,
         backend: VLMBackend,
         payload: PromptPayload,
+        *,
+        with_logprobs: bool = False,
     ) -> list[VLMResponse] | None:
         """Check cache for a single backend + payload combination."""
         mcfg = self._backend_configs.get(backend.model_name)
@@ -862,6 +1012,7 @@ class Pipeline:
             claim_id=cache_claim_id,
             text_prompt=payload.text_prompt,
             images_b64=payload.images_b64,
+            with_logprobs=with_logprobs,
         )
 
     def _cache_store_for_backend(
@@ -869,6 +1020,8 @@ class Pipeline:
         backend: VLMBackend,
         payload: PromptPayload,
         responses: list[VLMResponse],
+        *,
+        with_logprobs: bool = False,
     ) -> None:
         """Write responses to cache for a single backend + payload."""
         mcfg = self._backend_configs.get(backend.model_name)
@@ -884,6 +1037,7 @@ class Pipeline:
             text_prompt=payload.text_prompt,
             images_b64=payload.images_b64,
             responses=responses,
+            with_logprobs=with_logprobs,
         )
 
     async def _query_backends(
@@ -1006,13 +1160,16 @@ class Pipeline:
                 "responses": [],
             }
             for resp in result.responses:
-                entry["responses"].append({
+                rec: dict[str, Any] = {
                     "model": resp.model_name,
                     "predicted_label": resp.predicted_label,
                     "confidence": resp.confidence,
                     "reasoning": resp.reasoning,
                     "raw_response": resp.raw_response,
-                })
+                }
+                if resp.token_logprobs is not None:
+                    rec["token_logprobs"] = resp.token_logprobs
+                entry["responses"].append(rec)
             log_entries.append(entry)
 
         with open(out_path, "w", encoding="utf-8") as f:

@@ -15,7 +15,7 @@ from tenacity import (
 
 from ..data.types import VLMResponse
 from .base import VLMBackend
-from .parsing import parse_vlm_response
+from .parsing import extract_verdict_logprobs, parse_vlm_response
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,8 @@ class LocalVLMBackend(VLMBackend):
             --tensor-parallel-size 2 \\
             --port 8100
     """
+
+    supports_logprobs = True
 
     def __init__(
         self,
@@ -56,6 +58,7 @@ class LocalVLMBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Any | None = None,
+        request_logprobs: bool = False,
     ) -> list[VLMResponse]:
         content: list[dict[str, Any]] = []
         for img_b64 in images:
@@ -80,13 +83,17 @@ class LocalVLMBackend(VLMBackend):
             reraise=True,
         )
         async def _call() -> Any:
-            return await self._client.chat.completions.create(
-                model=self.model_id,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                n=n,
-            )
+            kwargs: dict[str, Any] = {
+                "model": self.model_id,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "n": n,
+            }
+            if request_logprobs:
+                kwargs["logprobs"] = True
+                kwargs["top_logprobs"] = 5
+            return await self._client.chat.completions.create(**kwargs)
 
         response = await _call()
 
@@ -94,6 +101,11 @@ class LocalVLMBackend(VLMBackend):
         for choice in response.choices or []:
             raw = choice.message.content or ""
             label, confidence, reasoning = parse_vlm_response(raw)
+            token_logprobs = None
+            if request_logprobs:
+                lp = getattr(choice, "logprobs", None)
+                content_items = getattr(lp, "content", None) if lp else None
+                token_logprobs = extract_verdict_logprobs(content_items)
             results.append(
                 VLMResponse(
                     model_name=self.model_name,
@@ -101,6 +113,7 @@ class LocalVLMBackend(VLMBackend):
                     confidence=confidence,
                     reasoning=reasoning,
                     raw_response=raw,
+                    token_logprobs=token_logprobs,
                 )
             )
             if on_sample_done:

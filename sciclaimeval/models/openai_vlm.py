@@ -7,7 +7,7 @@ import logging
 import re
 from typing import Any
 
-from .parsing import parse_vlm_response
+from .parsing import extract_verdict_logprobs, parse_vlm_response
 from .rate_limiter import AsyncRateLimiter
 
 from openai import AsyncOpenAI, RateLimitError, APIStatusError
@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 
 class OpenAIBackend(VLMBackend):
+    supports_logprobs = True
+
     def __init__(
         self,
         model_name: str,
@@ -47,6 +49,7 @@ class OpenAIBackend(VLMBackend):
         messages: list[dict[str, Any]],
         temperature: float,
         max_tokens: int,
+        request_logprobs: bool = False,
     ) -> Any:
         """Make a single API call with rate limiting and 429 retry."""
         for attempt in range(self._max_retries):
@@ -61,6 +64,10 @@ class OpenAIBackend(VLMBackend):
                 }
                 if not self._reasoning:
                     api_kwargs["temperature"] = temperature
+                # Reasoning models reject logprobs; only request them otherwise.
+                if request_logprobs and not self._reasoning:
+                    api_kwargs["logprobs"] = True
+                    api_kwargs["top_logprobs"] = 5
                 return await self._client.chat.completions.create(**api_kwargs)
             except RateLimitError as e:
                 reset_ms = self._extract_reset_ms(e)
@@ -97,6 +104,7 @@ class OpenAIBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Any | None = None,
+        request_logprobs: bool = False,
     ) -> list[VLMResponse]:
         content: list[dict[str, Any]] = []
         for img_b64 in images:
@@ -116,11 +124,17 @@ class OpenAIBackend(VLMBackend):
         results: list[VLMResponse] = []
         for _ in range(n):
             response = await self._single_api_call(
-                messages, temperature, max_tokens
+                messages, temperature, max_tokens,
+                request_logprobs=request_logprobs,
             )
             for choice in response.choices or []:
                 raw = choice.message.content or ""
                 label, confidence, reasoning = parse_vlm_response(raw)
+                token_logprobs = None
+                if request_logprobs:
+                    lp = getattr(choice, "logprobs", None)
+                    content_items = getattr(lp, "content", None) if lp else None
+                    token_logprobs = extract_verdict_logprobs(content_items)
                 results.append(
                     VLMResponse(
                         model_name=self.model_name,
@@ -128,6 +142,7 @@ class OpenAIBackend(VLMBackend):
                         confidence=confidence,
                         reasoning=reasoning,
                         raw_response=raw,
+                        token_logprobs=token_logprobs,
                     )
                 )
             if on_sample_done:

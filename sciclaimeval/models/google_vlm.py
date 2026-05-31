@@ -50,6 +50,7 @@ class GoogleBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Any | None = None,
+        request_logprobs: bool = False,  # no-op: Gemini does not expose token logprobs
     ) -> list[VLMResponse]:
         from google.genai import types as genai_types
 

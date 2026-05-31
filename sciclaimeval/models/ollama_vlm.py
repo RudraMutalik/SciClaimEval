@@ -63,6 +63,7 @@ class OllamaBackend(VLMBackend):
         max_tokens: int = 2048,
         n: int = 1,
         on_sample_done: Any | None = None,
+        request_logprobs: bool = False,  # no-op: Ollama's OpenAI-compat layer ignores logprobs for vision models
     ) -> list[VLMResponse]:
         content: list[dict[str, Any]] = []
         for img_b64 in images:

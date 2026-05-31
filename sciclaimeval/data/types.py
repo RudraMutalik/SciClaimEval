@@ -95,6 +95,11 @@ class VLMResponse(BaseModel):
     confidence: float | None = None
     reasoning: str = ""
     raw_response: str = ""
+    # Populated by backends that expose token-level logprobs (OpenAI-family,
+    # vLLM via OpenAI-compatible chat completions). Conventional keys when
+    # present: "lp_supported", "lp_refuted", "p_supported". None means the
+    # backend did not provide logprobs for this response.
+    token_logprobs: dict[str, float] | None = None
 
 
 class SampleResult(BaseModel):
