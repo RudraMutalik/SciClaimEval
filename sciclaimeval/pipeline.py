@@ -882,6 +882,14 @@ class Pipeline:
                 total_d = len(direct_payloads) * n_d * len(self.backends)
                 eta2 = ETATracker(total_d)
 
+                def _store_direct(
+                    payload: PromptPayload, responses: list[VLMResponse],
+                ) -> None:
+                    sid = payload.claim_ids[0]
+                    if sid not in direct_results:
+                        direct_results[sid] = SampleResult(claim_id=sid)
+                    direct_results[sid].responses.extend(responses)
+
                 with Progress(
                     SpinnerColumn(),
                     TextColumn("[progress.description]{task.description}"),
@@ -903,21 +911,64 @@ class Pipeline:
                         eta2.mark_cached()
                         progress2.advance(task2_id)
 
-                    sem2 = asyncio.Semaphore(cfg.inference.max_concurrency)
+                    batching_backends_e = [
+                        b for b in self.backends if b.supports_batching
+                    ]
+                    api_backends_e = [
+                        b for b in self.backends if not b.supports_batching
+                    ]
 
-                    async def _escalate(payload: PromptPayload) -> None:
-                        async with sem2:
-                            sid = payload.claim_ids[0]
-                            responses = await self._query_backends(
-                                self.backends, payload,
+                    # Batching backends — pack all ambiguous payloads into
+                    # one query_batch() call per backend so the OpenAI Batch
+                    # API submits a single multi-row batch, not N single-row
+                    # batches.
+                    for backend in batching_backends_e:
+                        uncached_payloads_e: list[PromptPayload] = []
+                        for payload in direct_payloads:
+                            cached = self._cache_lookup_for_backend(backend, payload)
+                            if cached is not None and len(cached) >= n_d:
+                                _store_direct(payload, cached[:n_d])
+                                for _ in range(n_d):
+                                    adv_cached2()
+                            else:
+                                uncached_payloads_e.append(payload)
+
+                        batch_size = (
+                            backend.preferred_batch_size or cfg.inference.batch_size
+                        )
+                        for i in range(0, len(uncached_payloads_e), batch_size):
+                            chunk = uncached_payloads_e[i:i + batch_size]
+                            prompts = [(p.text_prompt, p.images_b64) for p in chunk]
+                            batch_responses = await backend.query_batch(
+                                prompts,
+                                temperature=cfg.inference.temperature,
+                                max_tokens=cfg.inference.max_tokens,
+                                n=n_d,
                                 on_sample_done=adv_api2,
-                                on_cached_done=adv_cached2,
                             )
-                            if sid not in direct_results:
-                                direct_results[sid] = SampleResult(claim_id=sid)
-                            direct_results[sid].responses.extend(responses)
+                            for payload, responses in zip(chunk, batch_responses):
+                                self._cache_store_for_backend(
+                                    backend, payload, responses,
+                                )
+                                _store_direct(payload, responses)
 
-                    await asyncio.gather(*[_escalate(p) for p in direct_payloads])
+                    # API backends — per-payload concurrent dispatch through
+                    # the existing self-consistency machinery.
+                    if api_backends_e:
+                        sem2 = asyncio.Semaphore(cfg.inference.max_concurrency)
+
+                        async def _escalate_one(payload: PromptPayload) -> None:
+                            async with sem2:
+                                responses = await self._query_backends(
+                                    api_backends_e, payload,
+                                    on_sample_done=adv_api2,
+                                    on_cached_done=adv_cached2,
+                                )
+                                _store_direct(payload, responses)
+
+                        await asyncio.gather(
+                            *[_escalate_one(p) for p in direct_payloads]
+                        )
 
                 direct_preds = self.aggregator.aggregate_task2(direct_results)
                 override = {p.id_value: p for p in direct_preds}

@@ -19,8 +19,6 @@ logger = logging.getLogger(__name__)
 
 
 class OpenAIBackend(VLMBackend):
-    supports_logprobs = True
-
     def __init__(
         self,
         model_name: str,
@@ -43,6 +41,13 @@ class OpenAIBackend(VLMBackend):
         self._retry_base_delay = retry_base_delay
         self._rate_limiter = rate_limiter
         self._reasoning = reasoning
+
+    @property
+    def supports_logprobs(self) -> bool:
+        # Reasoning models (o-series, gpt-5.x reasoning variants) reject
+        # logprobs *and* non-default temperature, so the whole logprob path
+        # must be skipped for them.
+        return not self._reasoning
 
     async def _single_api_call(
         self,

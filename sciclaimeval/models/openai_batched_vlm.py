@@ -46,7 +46,10 @@ class OpenAIBatchedBackend(VLMBackend):
     without re-submitting.
     """
 
-    supports_logprobs = True
+    @property
+    def supports_logprobs(self) -> bool:
+        # Reasoning models reject logprobs *and* non-default temperature.
+        return not self._reasoning
 
     def __init__(
         self,
@@ -443,13 +446,29 @@ class OpenAIBatchedBackend(VLMBackend):
         if terminal_status == "completed":
             output_file_id = getattr(batch_obj, "output_file_id", None)
             error_file_id = getattr(batch_obj, "error_file_id", None)
+            rc = getattr(batch_obj, "request_counts", None)
+            total = (getattr(rc, "total", 0) if rc else 0) or 0
+            completed = (getattr(rc, "completed", 0) if rc else 0) or 0
+            failed = (getattr(rc, "failed", 0) if rc else 0) or 0
             if output_file_id:
                 await self._download_and_parse(batch_id, output_file_id, error_file_id)
+                if failed > 0:
+                    logger.warning(
+                        "%s: batch %s has %d/%d failed requests — sampling errors",
+                        self.model_name, batch_id, failed, total,
+                    )
+                    await self._log_error_file_sample(batch_id, error_file_id)
             else:
+                # All requests failed: OpenAI returns no output file, only an
+                # error file. Surface the first few errors so the user can see
+                # what's actually broken (invalid model id, bad image, unsupported
+                # param like logprobs on a reasoning model, etc.).
                 logger.warning(
-                    "%s: batch %s completed but has no output_file_id",
-                    self.model_name, batch_id,
+                    "%s: batch %s completed with no output_file_id "
+                    "(failed=%d/%d, error_file_id=%s)",
+                    self.model_name, batch_id, failed, total, error_file_id,
                 )
+                await self._log_error_file_sample(batch_id, error_file_id)
         else:
             logger.error(
                 "%s: batch %s ended with status=%s",
@@ -538,6 +557,76 @@ class OpenAIBatchedBackend(VLMBackend):
             "%s: batch %s parsed (%d/%d responses populated)",
             self.model_name, batch_id, len(responses), len(state.payloads),
         )
+
+    async def _log_error_file_sample(
+        self,
+        batch_id: str,
+        error_file_id: str | None,
+        max_examples: int = 3,
+    ) -> None:
+        """Download the batch error file and log a few example errors.
+
+        OpenAI writes per-request errors into a separate JSONL file when a
+        batch has failures.  When every request fails, there's no output file
+        at all — just this one.  Surfacing the first few errors tells the
+        user exactly what's wrong (model id, image, unsupported param, etc.).
+        """
+        if not error_file_id:
+            logger.warning(
+                "%s: batch %s has no error_file_id either — nothing to inspect",
+                self.model_name, batch_id,
+            )
+            return
+        try:
+            content = await self._with_retry(
+                "files.content(errors)",
+                lambda: self._client.files.content(error_file_id),
+            )
+            text = self._response_text(content)
+        except Exception:
+            logger.error(
+                "%s: failed to download error file %s for batch %s",
+                self.model_name, error_file_id, batch_id, exc_info=True,
+            )
+            return
+
+        n_seen = 0
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            cid = obj.get("custom_id", "?")
+            # Per-request error sits either at the top level (`error`) or
+            # inside `response.body.error` depending on what failed.
+            err = obj.get("error")
+            if err is None:
+                resp = obj.get("response") or {}
+                body = resp.get("body") or {}
+                err = body.get("error")
+            if err is None:
+                continue
+            if isinstance(err, dict):
+                code = err.get("code") or err.get("type") or "?"
+                msg = (err.get("message") or "").strip()
+            else:
+                code = "?"
+                msg = str(err)
+            logger.warning(
+                "%s:   error[%s] code=%s msg=%s",
+                self.model_name, cid, code, msg[:300],
+            )
+            n_seen += 1
+            if n_seen >= max_examples:
+                break
+        if n_seen == 0:
+            logger.warning(
+                "%s: error file %s for batch %s parsed but contained no error records",
+                self.model_name, error_file_id, batch_id,
+            )
 
     # ------------------------------------------------------------------
     # Helpers
