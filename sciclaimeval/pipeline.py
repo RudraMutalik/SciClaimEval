@@ -192,6 +192,7 @@ class Pipeline:
                     retry_base_delay=self.config.inference.retry_base_delay,
                     rate_limiter=self._rate_limiter,
                     cache_dir=self.config.cache.dir,
+                    batch_max_requests=self.config.inference.openai_batch_max_requests,
                 )
                 backends.append(backend)
                 logger.info("Initialised backend: %s (%s)", mcfg.name, mcfg.provider)

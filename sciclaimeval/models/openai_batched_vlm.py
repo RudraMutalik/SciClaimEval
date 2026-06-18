@@ -62,6 +62,8 @@ class OpenAIBatchedBackend(VLMBackend):
         retry_base_delay: float = 1.0,
         rate_limiter: Any = None,
         reasoning: bool = False,
+        retry_failed: bool = True,
+        max_requests_per_batch: int = MAX_REQUESTS_PER_BATCH,
         **kwargs: Any,
     ) -> None:
         super().__init__(model_name, model_id)
@@ -70,6 +72,15 @@ class OpenAIBatchedBackend(VLMBackend):
         self._max_retries = max_retries
         self._retry_base_delay = retry_base_delay
         self._rate_limiter = rate_limiter
+        # Cap rows per batch; never exceed OpenAI's hard 45K limit. Smaller
+        # batches finish faster and limit damage if one stalls or expires.
+        self._max_requests_per_batch = max(
+            1, min(max_requests_per_batch, MAX_REQUESTS_PER_BATCH)
+        )
+        # When True, requests that ran but hard-failed are resubmitted on a
+        # re-run (alongside requests that never ran). When False, hard-failures
+        # are recorded as covered (empty result) and not retried.
+        self._retry_failed = retry_failed
         self._state = BatchStateManager(Path(state_dir))
         self._warned_single_query = False
 
@@ -113,6 +124,54 @@ class OpenAIBatchedBackend(VLMBackend):
         )
         return out[0] if out else []
 
+    @staticmethod
+    def _route_hashes(
+        hashes: list[str],
+        all_states: list[BatchState],
+    ) -> tuple[dict[str, tuple[str, str]], list[str]]:
+        """Map each payload_hash to a usable ``(batch_id, custom_id)`` and
+        return the de-duplicated list of hashes still uncovered.
+
+        A *terminal* batch entry is usable only if it produced a response
+        record — i.e. its ``custom_id`` is a key in ``state.responses`` (a
+        request that ran, whether it succeeded or hard-failed).  Entries that
+        are absent from a terminal batch's ``responses`` never ran (the batch
+        expired or was cancelled before reaching them), so they are left
+        uncovered and the caller resubmits them.  Entries of an *in-flight*
+        (non-terminal) batch are usable too — the caller will wait on them.
+
+        Sampling settings are encoded in the hash, so any match is safe to
+        reuse.  Resolved entries (response present) are preferred over pending
+        ones when the same hash appears in more than one batch.
+        """
+        hash_to_entry: dict[str, tuple[str, str]] = {}
+        resolved: set[str] = set()
+        for state in all_states:
+            terminal = state.status in TERMINAL_STATUSES
+            for entry in state.payloads:
+                keyed = entry.custom_id in state.responses
+                if terminal and not keyed:
+                    # Expired / never-ran request: leave it uncovered so the
+                    # caller resubmits just this one, not the whole batch.
+                    continue
+                if entry.payload_hash in resolved:
+                    continue  # already have a resolved entry; nothing better
+                if keyed or entry.payload_hash not in hash_to_entry:
+                    hash_to_entry[entry.payload_hash] = (
+                        state.batch_id, entry.custom_id,
+                    )
+                    if keyed:
+                        resolved.add(entry.payload_hash)
+
+        seen: set[str] = set()
+        uncovered: list[str] = []
+        for h in hashes:
+            if h in hash_to_entry or h in seen:
+                continue
+            seen.add(h)
+            uncovered.append(h)
+        return hash_to_entry, uncovered
+
     async def query_batch(
         self,
         prompts: list[tuple[str, list[str]]],
@@ -138,88 +197,126 @@ class OpenAIBatchedBackend(VLMBackend):
             )
             for text, imgs in prompts
         ]
+        prompt_by_hash: dict[str, tuple[str, list[str]]] = {
+            h: (text, imgs) for h, (text, imgs) in zip(hashes, prompts)
+        }
 
-        # Step 1. Index existing (non-failed) state files by payload_hash.
-        # Sampling settings are encoded in the hash, so any match is safe to reuse.
-        hash_to_entry: dict[str, tuple[str, str]] = {}
-        all_states = self._state.list_all()
-        states_by_id: dict[str, BatchState] = {s.batch_id: s for s in all_states}
-        for state in all_states:
-            if state.status in {"failed", "expired", "cancelled"}:
-                continue
-            for entry in state.payloads:
-                if entry.payload_hash in hash_to_entry:
-                    existing_bid, _ = hash_to_entry[entry.payload_hash]
-                    existing = states_by_id.get(existing_bid)
-                    if existing and existing.is_complete_with_responses:
-                        continue  # prefer the already-completed one
-                hash_to_entry[entry.payload_hash] = (state.batch_id, entry.custom_id)
+        # Clamped progress: each prompt contributes exactly ``n`` sample-events.
+        # Multiple submit→wait rounds (e.g. resuming after a batch expired and
+        # resubmitting the unfinished remainder) must never fire more than the
+        # total, so wrap the callback in a global clamp.
+        total_events = len(hashes) * n
+        fired = 0
 
-        # Step 2. Identify prompts not yet covered by any usable batch.
-        uncovered: list[tuple[int, str, str, list[str]]] = []
-        for i, (h, (text, imgs)) in enumerate(zip(hashes, prompts)):
-            if h not in hash_to_entry:
-                uncovered.append((i, h, text, imgs))
+        def fire_one() -> None:
+            nonlocal fired
+            if on_sample_done is not None and fired < total_events:
+                on_sample_done()
+                fired += 1
 
-        # Step 3. Submit new batches for uncovered prompts.
-        if uncovered:
-            logger.info(
-                "%s: submitting %d new request(s) across OpenAI batches",
-                self.model_name, len(uncovered),
-            )
-            chunks = self._pack_chunks(
-                uncovered, n=n, temperature=temperature, max_tokens=max_tokens,
-                request_logprobs=effective_request_logprobs,
-            )
-            for chunk in chunks:
-                state = await self._submit_chunk(
-                    chunk, n=n, temperature=temperature, max_tokens=max_tokens,
-                )
-                states_by_id[state.batch_id] = state
-                for entry in state.payloads:
-                    hash_to_entry.setdefault(
-                        entry.payload_hash, (state.batch_id, entry.custom_id),
-                    )
+        progress: Callable[[], None] | None = (
+            fire_one if on_sample_done is not None else None
+        )
 
-        # Step 4. Split prompts into already-done vs. still-pending batches.
-        relevant_batch_ids: set[str] = set()
-        for h in hashes:
-            bid, _ = hash_to_entry[h]
-            st = states_by_id.get(bid)
-            if st is not None and not st.is_complete_with_responses:
-                relevant_batch_ids.add(bid)
+        attempted: set[str] = set()       # hashes we've resubmitted this call
 
-        # Fire progress immediately for prompts whose batch is already done.
-        if on_sample_done:
+        # Fire "already done" progress once, up front, for prompts a *prior*
+        # run already resolved (response present on disk). Prompts resolved by
+        # this call's own waits are reported by _wait_for_batch instead, so
+        # firing here would double-count (the clamp would then peg the bar at
+        # 100% before later rounds run).
+        if progress is not None:
+            init_entry, _ = self._route_hashes(hashes, self._state.list_all())
             for h in hashes:
-                bid, _ = hash_to_entry[h]
-                st = states_by_id.get(bid)
-                if st is not None and st.is_complete_with_responses:
+                entry = init_entry.get(h)
+                if entry is None:
+                    continue
+                bid, cid = entry
+                st = self._state.load(bid)
+                if st is not None and cid in st.responses:
                     for _ in range(n):
-                        on_sample_done()
+                        progress()
 
-        # Step 5. Wait on pending batches concurrently, with proportional progress.
-        if relevant_batch_ids:
-            batch_hash_count: dict[str, int] = {bid: 0 for bid in relevant_batch_ids}
+        # Round loop: harvest existing results, resubmit the uncovered (expired
+        # / never-ran) remainder, wait, then re-evaluate.  Each uncovered hash
+        # is submitted at most once per call, which bounds the loop.
+        while True:
+            all_states = self._state.list_all()
+            states_by_id: dict[str, BatchState] = {
+                s.batch_id: s for s in all_states
+            }
+            hash_to_entry, uncovered = self._route_hashes(hashes, all_states)
+
+            # Submit batches for not-yet-attempted uncovered prompts.
+            to_submit = [h for h in uncovered if h not in attempted]
+            if to_submit:
+                logger.info(
+                    "%s: submitting %d new request(s) across OpenAI batches",
+                    self.model_name, len(to_submit),
+                )
+                pack_input = [
+                    (i, h, prompt_by_hash[h][0], prompt_by_hash[h][1])
+                    for i, h in enumerate(to_submit)
+                ]
+                chunks = self._pack_chunks(
+                    pack_input, n=n, temperature=temperature,
+                    max_tokens=max_tokens,
+                    request_logprobs=effective_request_logprobs,
+                )
+                for chunk in chunks:
+                    await self._submit_chunk(
+                        chunk, n=n, temperature=temperature, max_tokens=max_tokens,
+                    )
+                attempted.update(to_submit)
+                # Re-read state so the freshly submitted batches are routed.
+                all_states = self._state.list_all()
+                states_by_id = {s.batch_id: s for s in all_states}
+                hash_to_entry, _ = self._route_hashes(hashes, all_states)
+
+            # Batches we still need to wait on: those holding an unresolved
+            # entry for one of our prompts that is not yet terminal.
+            batch_wait_count: dict[str, int] = {}
             for h in hashes:
-                bid, _ = hash_to_entry[h]
-                if bid in batch_hash_count:
-                    batch_hash_count[bid] += 1
+                entry = hash_to_entry.get(h)
+                if entry is None:
+                    continue
+                bid, cid = entry
+                st = states_by_id.get(bid)
+                if st is None or st.status in TERMINAL_STATUSES:
+                    continue
+                if cid in st.responses:
+                    continue
+                batch_wait_count[bid] = batch_wait_count.get(bid, 0) + 1
+
+            if not batch_wait_count:
+                # Nothing left in flight and nothing new to submit → done.
+                break
 
             await asyncio.gather(*[
                 self._wait_for_batch(
                     bid,
-                    our_request_count=batch_hash_count[bid],
+                    our_request_count=count,
                     n=n,
-                    on_sample_done=on_sample_done,
+                    on_sample_done=progress,
                 )
-                for bid in relevant_batch_ids
+                for bid, count in batch_wait_count.items()
             ])
 
-        # Step 6. Assemble final results in original input order.
+        # Top up any unfired progress so the bar reaches 100%.
+        if progress is not None:
+            while fired < total_events:
+                progress()
+
+        # Assemble final results in original input order.
+        final_states = self._state.list_all()
+        hash_to_entry, _ = self._route_hashes(hashes, final_states)
         out: list[list[VLMResponse]] = []
         for h in hashes:
-            bid, custom_id = hash_to_entry[h]
+            entry = hash_to_entry.get(h)
+            if entry is None:
+                out.append([])
+                continue
+            bid, custom_id = entry
             st = self._state.load(bid)
             if st is None:
                 out.append([])
@@ -295,7 +392,7 @@ class OpenAIBatchedBackend(VLMBackend):
 
             if current and (
                 current_bytes + line_bytes > MAX_BATCH_FILE_BYTES
-                or len(current) >= MAX_REQUESTS_PER_BATCH
+                or len(current) >= self._max_requests_per_batch
             ):
                 chunks.append(current)
                 current = []
@@ -443,41 +540,64 @@ class OpenAIBatchedBackend(VLMBackend):
 
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
-        if terminal_status == "completed":
-            output_file_id = getattr(batch_obj, "output_file_id", None)
-            error_file_id = getattr(batch_obj, "error_file_id", None)
-            rc = getattr(batch_obj, "request_counts", None)
-            total = (getattr(rc, "total", 0) if rc else 0) or 0
-            completed = (getattr(rc, "completed", 0) if rc else 0) or 0
-            failed = (getattr(rc, "failed", 0) if rc else 0) or 0
-            if output_file_id:
-                await self._download_and_parse(batch_id, output_file_id, error_file_id)
-                if failed > 0:
-                    logger.warning(
-                        "%s: batch %s has %d/%d failed requests — sampling errors",
-                        self.model_name, batch_id, failed, total,
-                    )
-                    await self._log_error_file_sample(batch_id, error_file_id)
-            else:
-                # All requests failed: OpenAI returns no output file, only an
-                # error file. Surface the first few errors so the user can see
-                # what's actually broken (invalid model id, bad image, unsupported
-                # param like logprobs on a reasoning model, etc.).
+        output_file_id = getattr(batch_obj, "output_file_id", None)
+        error_file_id = getattr(batch_obj, "error_file_id", None)
+        rc = getattr(batch_obj, "request_counts", None)
+        total = (getattr(rc, "total", 0) if rc else 0) or 0
+        completed = (getattr(rc, "completed", 0) if rc else 0) or 0
+        failed = (getattr(rc, "failed", 0) if rc else 0) or 0
+
+        if terminal_status != "completed":
+            # An expired batch still exposes whatever requests finished before
+            # the 24h window closed (and a cancelled one whatever ran before
+            # cancellation). Harvest those instead of discarding them; the
+            # unfinished remainder is absent from the output file, so it stays
+            # uncovered and gets resubmitted on the next round / run.
+            logger.warning(
+                "%s: batch %s ended with status=%s (completed=%d, failed=%d, total=%d)",
+                self.model_name, batch_id, terminal_status, completed, failed, total,
+            )
+
+        if output_file_id:
+            await self._download_and_parse(batch_id, output_file_id, error_file_id)
+            unfinished = total - completed - failed if total else 0
+            if failed > 0 or unfinished > 0:
                 logger.warning(
-                    "%s: batch %s completed with no output_file_id "
-                    "(failed=%d/%d, error_file_id=%s)",
-                    self.model_name, batch_id, failed, total, error_file_id,
+                    "%s: batch %s — %d completed, %d failed, %d unfinished of %d; "
+                    "failed/unfinished requests will be resubmitted",
+                    self.model_name, batch_id, completed, failed,
+                    max(0, unfinished), total,
                 )
                 await self._log_error_file_sample(batch_id, error_file_id)
         else:
-            logger.error(
-                "%s: batch %s ended with status=%s",
+            # No output file at all: either every request failed (OpenAI emits
+            # only an error file) or the batch expired before anything ran.
+            # Surface the first few errors so the user can see what's broken
+            # (invalid model id, bad image, unsupported param, etc.).
+            logger.warning(
+                "%s: batch %s status=%s with no output_file_id "
+                "(completed=%d, failed=%d/%d, error_file_id=%s)",
                 self.model_name, batch_id, terminal_status,
+                completed, failed, total, error_file_id,
             )
+            await self._log_error_file_sample(batch_id, error_file_id)
 
-        # Top up any unfired progress (rounding deficit, failed batch, etc.).
-        if on_sample_done and our_fired < our_total_samples:
-            for _ in range(our_total_samples - our_fired):
+        # Top up progress for the requests that produced a result (completed
+        # or hard-failed). A batch that completed normally fires its full
+        # share; an expired batch fires only the finished fraction, leaving the
+        # unfinished remainder for the resubmission round so the bar doesn't
+        # jump to 100% before that work actually runs. Any residual deficit is
+        # squared away by query_batch's final top-up once all rounds finish.
+        if on_sample_done and our_total_samples > 0:
+            resolved_req = completed + failed
+            if total > 0:
+                target = min(
+                    our_total_samples,
+                    (resolved_req * our_total_samples) // total,
+                )
+            else:
+                target = our_total_samples
+            while our_fired < target:
                 on_sample_done()
                 our_fired += 1
 
@@ -548,6 +668,15 @@ class OpenAIBatchedBackend(VLMBackend):
                 })
             responses[cid] = vlm_list
 
+        # When NOT retrying failures, record requests that ran but hard-failed
+        # (present in the error file) as empty results so a resume treats them
+        # as covered and does not resubmit them. When retry_failed is True
+        # (the default) we skip this, leaving hard-failures unkeyed — just like
+        # requests that never ran — so they are resubmitted on the re-run.
+        if not self._retry_failed:
+            for cid in await self._failed_custom_ids(batch_id, error_file_id):
+                responses.setdefault(cid, [])
+
         state.openai_output_file_id = output_file_id
         state.openai_error_file_id = error_file_id
         state.completed_at = time.time()
@@ -557,6 +686,43 @@ class OpenAIBatchedBackend(VLMBackend):
             "%s: batch %s parsed (%d/%d responses populated)",
             self.model_name, batch_id, len(responses), len(state.payloads),
         )
+
+    async def _failed_custom_ids(
+        self, batch_id: str, error_file_id: str | None,
+    ) -> set[str]:
+        """Return the set of custom_ids that ran but errored, from the error file.
+
+        Used to mark hard-failed requests as covered (empty result) so a resume
+        doesn't resubmit them indefinitely. Returns an empty set when there is
+        no error file or it can't be read — callers degrade gracefully.
+        """
+        if not error_file_id:
+            return set()
+        try:
+            content = await self._with_retry(
+                "files.content(errors)",
+                lambda: self._client.files.content(error_file_id),
+            )
+            text = self._response_text(content)
+        except Exception:
+            logger.error(
+                "%s: failed to download error file %s for batch %s",
+                self.model_name, error_file_id, batch_id, exc_info=True,
+            )
+            return set()
+        cids: set[str] = set()
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            cid = obj.get("custom_id")
+            if cid:
+                cids.add(cid)
+        return cids
 
     async def _log_error_file_sample(
         self,

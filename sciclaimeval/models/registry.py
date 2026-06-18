@@ -53,6 +53,7 @@ def get_backend(
     retry_base_delay: float = 1.0,
     rate_limiter: Any = None,
     cache_dir: Path | str | None = None,
+    batch_max_requests: int | None = None,
 ) -> VLMBackend:
     """Instantiate the appropriate backend for a model config entry."""
     cls = _import_backend(model_cfg.provider)
@@ -98,6 +99,8 @@ def get_backend(
             / "openai_batches"
             / _model_dir_name(model_cfg.name, model_cfg.provider, model_cfg.model_id)
         )
+        if batch_max_requests is not None:
+            kwargs["max_requests_per_batch"] = batch_max_requests
 
     if model_cfg.reasoning:
         kwargs["reasoning"] = True

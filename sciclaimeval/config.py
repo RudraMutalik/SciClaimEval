@@ -89,6 +89,10 @@ class InferenceConfig(BaseModel):
     max_retries: int = 5
     retry_base_delay: float = 1.0
     batch_size: int = 4  # Batch size for PyTorch backends (tune per GPU VRAM)
+    # Max requests (rows) per OpenAI Batch API submission. Smaller batches
+    # finish faster and limit the blast radius if one stalls/expires; a single
+    # run is split across as many batches as needed. Capped at OpenAI's 45K.
+    openai_batch_max_requests: int = 100
 
 
 class EvidenceConfig(BaseModel):
