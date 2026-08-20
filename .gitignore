@@ -16,6 +16,8 @@ build/
 results/
 cache/
 
+SciClaimEval26_NTCIR_19_Proceedings (1)/
+
 # Data
 sciclaimeval-data/
 sciclaimeval-test-data/
