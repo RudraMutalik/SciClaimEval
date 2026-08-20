@@ -14,7 +14,7 @@ sciclaimeval/
 │   ├── loader.py             JSON data loading with path resolution
 │   └── pair_builder.py       Reconstruct claim pairs from flat lists
 ├── evidence/
-│   ├── table_parser.py       LaTeX/HTML/JSON → Markdown table conversion
+│   ├── table_ocr.py          PNG table OCR with a plain-text disk cache
 │   ├── figure_diff.py        Pixel-diff detection between paired figures
 │   └── context.py            Context routing + paper-level RAG retrieval
 ├── models/
@@ -37,7 +37,7 @@ sciclaimeval/
 | Method | Module | Description |
 |---|---|---|
 | **Joint Pair Reasoning** | `prompts/strategies.py` | Presents both evidence images simultaneously; directly optimises pair accuracy |
-| **Multi-Format Tables** | `evidence/table_parser.py` | Parses LaTeX/HTML into structured Markdown, bypassing vision errors |
+| **Table OCR** | `evidence/table_ocr.py` | Extracts auxiliary text directly from rendered table PNGs and caches it |
 | **Figure Diff Detection** | `evidence/figure_diff.py` | Highlights pixel-level differences between paired evidence images |
 | **Context-Conditioned Routing** | `evidence/context.py` | Routes by `use_context` field; retrieves from full paper when needed |
 | **Multi-Model Ensemble** | `models/`, `ensemble/` | Queries multiple VLMs (API + local) with self-consistency sampling |
@@ -49,6 +49,9 @@ sciclaimeval/
 ```bash
 pip install -r requirements.txt
 ```
+
+Table OCR also requires the Tesseract executable to be installed and available
+on `PATH`. Confirm the installation with `tesseract --version`.
 
 For local models (Linux with GPUs only):
 ```bash
@@ -68,6 +71,7 @@ Copy and edit `config.yaml`. All run-specific parameters live here:
   OpenRouter model IDs follow the `<vendor>/<model>` convention (e.g. `openai/o4-mini`).
   Browse available models at https://openrouter.ai/models
 - **Inference** — `num_samples` (self-consistency N), `temperature`, `max_concurrency`
+- **Evidence** — enable table OCR and choose its plain-text cache directory
 - **Strategy** — `joint_pair`, `independent`, or `decomposition`
 - **Ensemble** — voting method + pair consistency toggle
 
@@ -87,7 +91,6 @@ Copy and edit `config.yaml`. All run-specific parameters live here:
        ├── dev_task2_release.json    # Dev set — Task 2 (Claim Evidence Prediction)
        ├── figures/dev/              # Figure evidence PNGs
        ├── tables_png/dev/           # Table evidence PNGs
-       ├── tables/dev/               # Table source files (.tex / .html)
        └── papers/dev/               # Full paper JSON files
    ```
 
@@ -97,6 +100,8 @@ Copy and edit `config.yaml`. All run-specific parameters live here:
      data_dir: "./sciclaimeval-data/data"
    ```
    Evidence paths in the JSON (e.g. `tables_png/dev/val_tab_0001.png`) are resolved relative to this directory.
+   Table evidence is read only from these PNG files; optional LaTeX/HTML table
+   sources supplied with the dataset are not used.
 
 4. **Test set**: When released, place `task1_test_input.json` / `task2_test_input.json` in the same `data/` directory and set `split: "test"` in the config. Test inputs lack `label`, `operation`, `detail_others`, and `claim_id_pair` fields.
 
@@ -192,6 +197,9 @@ The pipeline caches VLM responses to disk so repeated runs skip already-complete
 
 ```
 cache/
+  ocr/
+    tables_png/dev/
+      val_tab_0001.txt
   task1/
     o4-mini__openrouter__openai_o4-mini/
       c001_a1b2c3d4e5f6.json

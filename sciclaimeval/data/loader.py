@@ -116,10 +116,6 @@ class DataLoader:
         # Resolve file paths relative to data_root
         if claim.evi_path:
             claim.resolved_evi_path = self._resolve_path(claim.evi_path)
-        if claim.evi_path_original:
-            claim.resolved_evi_path_original = self._resolve_path(
-                claim.evi_path_original
-            )
         if claim.paper_path:
             claim.resolved_paper_path = self._resolve_path(claim.paper_path)
         if task2:

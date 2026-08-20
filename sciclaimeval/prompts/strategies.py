@@ -4,15 +4,14 @@ image assembly for different reasoning approaches."""
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
-from ..data.types import Claim, ClaimPair, EvidenceType, ProcessedEvidence
+from ..data.types import Claim, ClaimPair, EvidenceType
 from ..evidence.context import ContextRouter
 from ..evidence.figure_diff import FigureDiff
-from ..evidence.table_parser import TableParser
+from ..evidence.table_ocr import TableOCR
 from ..models.base import VLMBackend
 from .templates import PromptBuilder
 
@@ -40,13 +39,13 @@ class PromptStrategy:
         strategy: Literal["independent", "joint_pair", "decomposition"],
         *,
         chain_of_thought: bool = True,
-        table_parser: TableParser | None = None,
+        table_ocr: TableOCR | None = None,
         figure_diff: FigureDiff | None = None,
         context_router: ContextRouter | None = None,
     ) -> None:
         self.strategy = strategy
         self.cot = chain_of_thought
-        self.table_parser = table_parser or TableParser()
+        self.table_ocr = table_ocr
         self.figure_diff = figure_diff or FigureDiff()
         self.context_router = context_router or ContextRouter()
 
@@ -147,14 +146,14 @@ class PromptStrategy:
                     continue
 
                 context = self.context_router.get_context(claim)
-                structured = self._get_structured_table(claim)
+                ocr_text = self._get_table_ocr(claim.evi_type, evi_path)
 
                 prompt = PromptBuilder.build_task1_independent(
                     claim=claim.claim,
                     evi_type=claim.evi_type,
                     caption=claim.caption,
                     context=context,
-                    structured_table=structured,
+                    ocr_text=ocr_text,
                     chain_of_thought=self.cot,
                 )
                 payloads.append(PromptPayload(
@@ -177,14 +176,14 @@ class PromptStrategy:
             return None
 
         context = self.context_router.get_context(claim)
-        structured = self._get_structured_table(claim)
+        ocr_text = self._get_table_ocr(claim.evi_type, claim.resolved_evi_path)
 
         prompt = PromptBuilder.build_task1_independent(
             claim=claim.claim,
             evi_type=claim.evi_type,
             caption=claim.caption,
             context=context,
-            structured_table=structured,
+            ocr_text=ocr_text,
             chain_of_thought=self.cot,
         )
         return PromptPayload(
@@ -218,14 +217,20 @@ class PromptStrategy:
                     diff_desc = diff_result.description
 
         context = self.context_router.get_context(claim_a)
-        structured = self._get_structured_table(claim_a)
+        ocr_text_a = self._get_table_ocr(
+            claim_a.evi_type, claim_a.resolved_evi_path
+        )
+        ocr_text_b = self._get_table_ocr(
+            claim_b.evi_type, claim_b.resolved_evi_path
+        )
 
         prompt = PromptBuilder.build_task1_joint_pair(
             claim=claim_a.claim,
             evi_type=claim_a.evi_type,
             caption=claim_a.caption,
             context=context,
-            structured_table=structured,
+            ocr_text_a=ocr_text_a,
+            ocr_text_b=ocr_text_b,
             diff_description=diff_desc,
             chain_of_thought=self.cot,
         )
@@ -289,12 +294,16 @@ class PromptStrategy:
                 diff_desc = diff_result.description
 
         context = self.context_router.get_context(claim)
+        ocr_text_1 = self._get_table_ocr(claim.evi_type, claim.resolved_evi_1_path)
+        ocr_text_2 = self._get_table_ocr(claim.evi_type, claim.resolved_evi_2_path)
 
         prompt = PromptBuilder.build_task2(
             claim=claim.claim,
             evi_type=claim.evi_type,
             caption=claim.caption,
             context=context,
+            ocr_text_1=ocr_text_1,
+            ocr_text_2=ocr_text_2,
             diff_description=diff_desc,
             chain_of_thought=self.cot,
         )
@@ -315,9 +324,9 @@ class PromptStrategy:
             return None
         return VLMBackend.load_and_fit_image_b64(path)
 
-    def _get_structured_table(self, claim: Claim) -> str | None:
-        if claim.evi_type != EvidenceType.TABLE:
+    def _get_table_ocr(
+        self, evi_type: EvidenceType | str, image_path: Path | None
+    ) -> str | None:
+        if evi_type != EvidenceType.TABLE or self.table_ocr is None:
             return None
-        if claim.resolved_evi_path_original:
-            return self.table_parser.parse(claim.resolved_evi_path_original)
-        return None
+        return self.table_ocr.extract(image_path)

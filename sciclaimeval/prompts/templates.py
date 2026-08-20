@@ -28,7 +28,7 @@ The evidence is provided as an image ({evi_type}). Examine it carefully.
 
 {caption_block}
 {context_block}
-{structured_table_block}
+{ocr_text_block}
 
 ## Instructions
 Determine whether the claim is **Supported** or **Refuted** by the evidence.
@@ -55,7 +55,7 @@ subtly modified so that it **refutes** the claim.
 
 {caption_block}
 {context_block}
-{structured_table_block}
+{ocr_text_block}
 {diff_block}
 
 ## Instructions
@@ -122,6 +122,7 @@ Either one could be the original — do not assume based on ordering.
 
 {caption_block}
 {context_block}
+{ocr_text_block}
 {diff_block}
 
 ## Instructions
@@ -160,7 +161,7 @@ class PromptBuilder:
         evi_type: str,
         caption: str = "",
         context: str = "",
-        structured_table: str | None = None,
+        ocr_text: str | None = None,
         chain_of_thought: bool = True,
     ) -> str:
         return TASK1_INDEPENDENT.format(
@@ -170,9 +171,10 @@ class PromptBuilder:
             context_block=(
                 f"**Context:** {context}" if context else ""
             ),
-            structured_table_block=(
-                f"**Structured table content:**\n{structured_table}"
-                if structured_table
+            ocr_text_block=(
+                "**OCR-extracted table text (may contain recognition errors):**\n"
+                f"{ocr_text}"
+                if ocr_text
                 else ""
             ),
             cot_instruction=COT_INSTRUCTION if chain_of_thought else NO_COT_INSTRUCTION,
@@ -184,7 +186,8 @@ class PromptBuilder:
         evi_type: str,
         caption: str = "",
         context: str = "",
-        structured_table: str | None = None,
+        ocr_text_a: str | None = None,
+        ocr_text_b: str | None = None,
         diff_description: str | None = None,
         chain_of_thought: bool = True,
     ) -> str:
@@ -201,10 +204,8 @@ class PromptBuilder:
             context_block=(
                 f"**Context:** {context}" if context else ""
             ),
-            structured_table_block=(
-                f"**Structured table content (Image A / Image B shown separately):**\n{structured_table}"
-                if structured_table
-                else ""
+            ocr_text_block=PromptBuilder._build_paired_ocr_block(
+                "Image A", ocr_text_a, "Image B", ocr_text_b
             ),
             diff_block=diff_block,
             cot_instruction=COT_INSTRUCTION if chain_of_thought else NO_COT_INSTRUCTION,
@@ -242,6 +243,8 @@ class PromptBuilder:
         evi_type: str,
         caption: str = "",
         context: str = "",
+        ocr_text_1: str | None = None,
+        ocr_text_2: str | None = None,
         diff_description: str | None = None,
         chain_of_thought: bool = True,
     ) -> str:
@@ -258,6 +261,29 @@ class PromptBuilder:
             context_block=(
                 f"**Context:** {context}" if context else ""
             ),
+            ocr_text_block=PromptBuilder._build_paired_ocr_block(
+                "evidence_id_1", ocr_text_1, "evidence_id_2", ocr_text_2
+            ),
             diff_block=diff_block,
             cot_instruction=COT_INSTRUCTION if chain_of_thought else NO_COT_INSTRUCTION,
         )
+
+    @staticmethod
+    def _build_paired_ocr_block(
+        label_a: str,
+        text_a: str | None,
+        label_b: str,
+        text_b: str | None,
+    ) -> str:
+        blocks: list[str] = []
+        if text_a:
+            blocks.append(
+                f"**OCR-extracted table text for {label_a} "
+                f"(may contain recognition errors):**\n{text_a}"
+            )
+        if text_b:
+            blocks.append(
+                f"**OCR-extracted table text for {label_b} "
+                f"(may contain recognition errors):**\n{text_b}"
+            )
+        return "\n\n".join(blocks)

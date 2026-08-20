@@ -35,7 +35,7 @@ class Claim(BaseModel):
     caption: str = ""
     evi_type: EvidenceType = EvidenceType.TABLE
     evi_path: str = ""  # Task 1: path to evidence PNG
-    evi_path_original: str | None = None  # Task 1 tables only: .tex/.html source
+    evi_path_original: str | None = None  # Optional dataset metadata; not used by inference
     context: str = ""
     domain: str = ""
     use_context: ContextUsage = ContextUsage.NO
@@ -51,7 +51,6 @@ class Claim(BaseModel):
 
     # Resolved absolute paths (filled by DataLoader)
     resolved_evi_path: Path | None = None
-    resolved_evi_path_original: Path | None = None
     resolved_paper_path: Path | None = None
     resolved_evi_1_path: Path | None = None
     resolved_evi_2_path: Path | None = None
@@ -70,11 +69,11 @@ class ClaimPair(BaseModel):
 
 
 class ProcessedEvidence(BaseModel):
-    """Evidence after processing (parsing / diff detection)."""
+    """Evidence after processing (OCR / diff detection)."""
 
     claim_id: str
-    # Structured table content (markdown/JSON) if available
-    structured_table: str | None = None
+    # OCR transcript extracted from a table PNG, if available
+    ocr_text: str | None = None
     # Base64-encoded PNG of the evidence
     image_b64: str | None = None
     # Base64-encoded diff overlay image (figures only)

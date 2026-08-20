@@ -23,7 +23,7 @@ from .ensemble.aggregator import EnsembleAggregator
 from .evaluation import evaluate_task1, evaluate_task2
 from .evidence.context import ContextRouter
 from .evidence.figure_diff import FigureDiff
-from .evidence.table_parser import TableParser
+from .evidence.table_ocr import TableOCR
 from .models.base import VLMBackend
 from .models.rate_limiter import AsyncRateLimiter
 from .models.registry import get_backend
@@ -106,7 +106,14 @@ class Pipeline:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.loader = DataLoader(config)
-        self.table_parser = TableParser()
+        self.table_ocr = (
+            TableOCR(
+                cache_dir=config.evidence.ocr_cache_dir,
+                data_root=self.loader.data_root,
+            )
+            if config.evidence.use_table_ocr
+            else None
+        )
         self.figure_diff = FigureDiff(
             ssim_threshold=config.evidence.diff_ssim_threshold
         )
@@ -114,7 +121,7 @@ class Pipeline:
         self.strategy = PromptStrategy(
             strategy=config.prompting.strategy,
             chain_of_thought=config.prompting.chain_of_thought,
-            table_parser=self.table_parser if config.evidence.prefer_structured_tables else None,
+            table_ocr=self.table_ocr,
             figure_diff=self.figure_diff if config.evidence.compute_figure_diffs else None,
             context_router=self.context_router,
         )

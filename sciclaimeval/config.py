@@ -96,7 +96,8 @@ class InferenceConfig(BaseModel):
 
 
 class EvidenceConfig(BaseModel):
-    prefer_structured_tables: bool = True
+    use_table_ocr: bool = True
+    ocr_cache_dir: str = "./cache/ocr"
     compute_figure_diffs: bool = True
     diff_ssim_threshold: float = 0.98
 
