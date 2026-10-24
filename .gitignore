@@ -34,3 +34,6 @@ sciclaimeval-test-data/
 *.out
 *.err
 results*
+
+output/
+tmp/
