@@ -60,12 +60,15 @@ pip install vllm
 
 ## Configuration
 
-Copy and edit `config.yaml`. All run-specific parameters live here:
+On a fresh checkout, copy the example and edit `config.yaml` for your run.
 
-- **API keys** — by default all models route through [OpenRouter](https://openrouter.ai/).
-  Set your key via environment variable or in the config:
-  - `SCICLAIMEVAL_OPENROUTER_API_KEY`
-  - Direct provider keys are also supported: `SCICLAIMEVAL_OPENAI_API_KEY`, `SCICLAIMEVAL_ANTHROPIC_API_KEY`, `SCICLAIMEVAL_GOOGLE_API_KEY`
+```bash
+cp config.example.yaml config.yaml
+```
+
+The example runs both dev subtasks with one sample per request. It uses GPT-4o mini through OpenRouter. [Model details](https://openrouter.ai/openai/gpt-4o-mini)
+
+- **API keys** — set `SCICLAIMEVAL_OPENROUTER_API_KEY` in your environment for the example model. Direct providers use `SCICLAIMEVAL_OPENAI_API_KEY`, `SCICLAIMEVAL_ANTHROPIC_API_KEY`, `SCICLAIMEVAL_GOOGLE_API_KEY`, or `SCICLAIMEVAL_GROK_API_KEY`.
 - **Data paths** — point `data.data_dir` to your local dataset clone
 - **Models** — enable/disable backends in the `models` list.
   OpenRouter model IDs follow the `<vendor>/<model>` convention (e.g. `openai/o4-mini`).
@@ -227,9 +230,10 @@ rm -rf ./cache
 
 ## Evaluation
 
-Use the official evaluation script:
+The pipeline scores predictions against the gold labels at the end of each development run. To generate predictions and see metrics for both subtasks, run this from the project root.
+
 ```bash
-python run_eval.py --task task1 \
-    --ground_truth_task1 data/task1_dev.json \
-    --pred_task1 results/task1_predictions.json
+python run.py -c config.yaml --split dev
 ```
+
+Task 1 reports claim accuracy, macro precision, recall and F1, and pair accuracy. Task 2 reports evidence-selection accuracy. The organizers also publish their [official evaluation code](https://github.com/SciClaimEval/sciclaimeval-shared-task#evaluation).

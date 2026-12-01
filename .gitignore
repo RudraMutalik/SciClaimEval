@@ -16,7 +16,9 @@ build/
 results/
 cache/
 
+# Publication sources
 SciClaimEval26_NTCIR_19_Proceedings (1)/
+/poster/
 
 # Data
 sciclaimeval-data/

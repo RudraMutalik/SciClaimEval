@@ -1,0 +1,12 @@
+# Set SCICLAIMEVAL_OPENROUTER_API_KEY in your environment for model requests.
+data:
+  data_dir: ./sciclaimeval-data/data
+  split: dev
+
+models:
+  - name: gpt-4o-mini
+    provider: openrouter
+    model_id: openai/gpt-4o-mini
+
+inference:
+  num_samples: 1
